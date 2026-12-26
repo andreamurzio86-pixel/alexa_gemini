@@ -6,10 +6,13 @@ app = Flask(__name__)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 def chiedi_a_gemini(domanda):
-    url = f"https://googleapis.com{GEMINI_API_KEY}"
+    base_url = "https://googleapis.com"
+    endpoint = f"/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    url = base_url + endpoint
+    
     prompt = f"Rispondi in italiano in modo chiaro, conciso e adatto a un assistente vocale, senza elenchi puntati, asterischi o markdown: {domanda}"
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
-
+    
     try:
         res = requests.post(url, json=payload, timeout=7)
         data = res.json()
