@@ -22,15 +22,12 @@ def chiedi_a_gemini(domanda, cronologia):
     }
     
     istruzioni = (
-        "Sei un compagno di conversazione intelligente, brillante e naturale che parla tramite un altoparlante smart. "
-        "Parla in italiano colloquiale, fluido e spontaneo, come farebbe un amico colto e simpatico. "
-        "Evita risposte enciclopediche rigide o troppo lunghe (massimo 3-4 frasi ben costruite). "
-        "Non usare MAI elenchi puntati, asterischi, cancelletti, simboli strani o parentesi. "
-        "Quando ha senso, concludi in modo naturale invitando a proseguire il discorso."
+        "Sei un assistente vocale intelligente su Amazon Echo. Rispondi in italiano naturale, "
+        "brillante e colloquiale (massimo 4 frasi). Non usare elenchi puntati, asterischi o markdown."
     )
     
     contents = []
-    for turno in cronologia[-10:]:
+    for turno in cronologia[-6:]:
         contents.append(turno)
     contents.append({"role": "user", "parts": [{"text": domanda}]})
     
@@ -43,18 +40,15 @@ def chiedi_a_gemini(domanda, cronologia):
         res = requests.post(url, headers=headers, json=payload, timeout=9)
         data = res.json()
         if "error" in data:
-            return f"C'è un problema con Google: {data['error'].get('message', '')}", cronologia
+            return f"Errore Google: {data['error'].get('message', '')}", cronologia
         testo = data["candidates"][0]["content"]["parts"][0]["text"]
-        testo_pulito = testo.replace("*", "").replace("#", "").replace("&", " e ").replace("<", "").replace(">", "").strip()
+        testo_pulito = testo.replace("*", "").replace("#", "").strip()
         
         cronologia.append({"role": "user", "parts": [{"text": domanda}]})
         cronologia.append({"role": "model", "parts": [{"text": testo_pulito}]})
-        return testo_pulito, cronologia[-10:]
-    except Exception as e:
-        return "Scusa, ho avuto un attimo di esitazione. Puoi ripetere?", cronologia
-
-def formatta_voce(testo):
-    return f'<speak><amazon:domain name="conversational">{testo}</amazon:domain></speak>'
+        return testo_pulito, cronologia[-6:]
+    except Exception:
+        return "Non sono riuscito a connettermi a Gemini. Riprova.", cronologia
 
 @app.route("/alexa", methods=["POST"])
 def alexa_webhook():
@@ -64,14 +58,14 @@ def alexa_webhook():
     cronologia = session_attrs.get("cronologia", [])
 
     if req_type == "LaunchRequest":
-        testo = "Eccomi! Di cosa ti va di parlare oggi?"
+        testo = "Eccomi, sono pronto. Cosa vuoi chiedermi?"
         fine_sessione = False
     elif req_type == "IntentRequest":
         intent = body.get("request", {}).get("intent", {})
         nome_intent = intent.get("name", "")
         
         if nome_intent in ["AMAZON.StopIntent", "AMAZON.CancelIntent"]:
-            testo = "Va bene, a dopo!"
+            testo = "A presto!"
             fine_sessione = True
         elif nome_intent == "ChatIntent":
             slots = intent.get("slots", {})
@@ -83,10 +77,10 @@ def alexa_webhook():
             if domanda:
                 testo, cronologia = chiedi_a_gemini(domanda, cronologia)
             else:
-                testo = "Non ho afferrato bene, dimmi pure."
+                testo = "Non ho capito, puoi ripetere?"
             fine_sessione = False
         else:
-            testo = "Scusa, non ho sentito bene l'inizio. Prova a riformulare la frase."
+            testo = "Riprova a farmi la domanda."
             fine_sessione = False
     else:
         testo = "A presto!"
@@ -96,13 +90,13 @@ def alexa_webhook():
         "version": "1.0",
         "sessionAttributes": {"cronologia": cronologia},
         "response": {
-            "outputSpeech": {"type": "SSML", "ssml": formatta_voce(testo)},
+            "outputSpeech": {"type": "PlainText", "text": testo},
             "shouldEndSession": fine_sessione
         }
     }
     if not fine_sessione:
         risposta["response"]["reprompt"] = {
-            "outputSpeech": {"type": "SSML", "ssml": formatta_voce("Ci sei ancora? Dimmi pure.")}
+            "outputSpeech": {"type": "PlainText", "text": "Dimmi pure."}
         }
     return jsonify(risposta)
 
