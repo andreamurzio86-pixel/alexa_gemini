@@ -3,23 +3,34 @@ import requests
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 def chiedi_a_gemini(domanda):
+    if not GEMINI_API_KEY:
+        return "Errore: la chiave API su Render risulta vuota."
+        
     base_url = "https://generativelanguage." + "googleapis.com"
-    endpoint = f"/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-    url = base_url + endpoint
+    url = base_url + "/v1beta/models/gemini-2.5-flash-lite:generateContent"
     
-    prompt = f"Rispondi in italiano in modo chiaro, conciso e adatto a un assistente vocale (massimo 4-5 frasi), senza elenchi puntati, asterischi o markdown: {domanda}"
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY
+    }
+    prompt = f"Rispondi in italiano in modo chiaro, conciso e adatto a un assistente vocale (massimo 4 frasi), senza elenchi puntati, asterischi o markdown: {domanda}"
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
     
     try:
-        res = requests.post(url, json=payload, timeout=8)
+        res = requests.post(url, headers=headers, json=payload, timeout=9)
         data = res.json()
+        if "error" in data:
+            msg = data["error"].get("message", "Errore sconosciuto")
+            print("ERRORE GOOGLE:", msg)
+            return f"Google ha risposto con un errore: {msg}"
         testo = data["candidates"][0]["content"]["parts"][0]["text"]
         return testo.replace("*", "").replace("#", "")
-    except Exception:
-        return "Mi dispiace, non sono riuscito a contattare Gemini in questo momento."
+    except Exception as e:
+        print("ECCEZIONE:", str(e))
+        return f"Errore tecnico di connessione: {str(e)}"
 
 @app.route("/alexa", methods=["POST"])
 def alexa_webhook():
