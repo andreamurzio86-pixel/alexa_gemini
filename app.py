@@ -1,4 +1,6 @@
 import os
+import re
+from datetime import datetime
 import requests
 from flask import Flask, request, jsonify
 
@@ -12,38 +14,43 @@ def ping():
 def chiedi_a_gemini(domanda, cronologia):
     if not GEMINI_API_KEY:
         return "Errore: chiave API mancante.", cronologia
-        
+
     base_url = "https://generativelanguage." + "googleapis.com"
     url = base_url + "/v1beta/models/gemini-3.5-flash-lite:generateContent"
-    
+
     headers = {
         "Content-Type": "application/json",
         "x-goog-api-key": GEMINI_API_KEY
     }
-    
+
+    oggi = datetime.now().strftime("%d/%m/%Y %H:%M")
     istruzioni = (
-        "Sei un assistente vocale intelligente su Amazon Echo. Rispondi in italiano naturale, "
-        "brillante e colloquiale (massimo 4 frasi). Non usare elenchi puntati, asterischi o markdown."
+        f"Sei un assistente vocale intelligente su Amazon Echo. La data e l'ora attuali sono {oggi}. "
+        "Usa la ricerca Google quando servono notizie recenti, meteo, risultati sportivi o dati aggiornati. "
+        "Rispondi in italiano naturale, brillante e colloquiale (massimo 4 frasi). "
+        "Non usare elenchi puntati, asterischi, cancelletti o simboli markdown."
     )
-    
+
     contents = []
     for turno in cronologia[-6:]:
         contents.append(turno)
     contents.append({"role": "user", "parts": [{"text": domanda}]})
-    
+
     payload = {
         "system_instruction": {"parts": [{"text": istruzioni}]},
-        "contents": contents
+        "contents": contents,
+        "tools": [{"google_search": {}}]
     }
-    
+
     try:
         res = requests.post(url, headers=headers, json=payload, timeout=9)
         data = res.json()
         if "error" in data:
             return f"Errore Google: {data['error'].get('message', '')}", cronologia
         testo = data["candidates"][0]["content"]["parts"][0]["text"]
-        testo_pulito = testo.replace("*", "").replace("#", "").strip()
-        
+        testo_pulito = re.sub(r"\[[^\]]*\]", "", testo)
+        testo_pulito = testo_pulito.replace("*", "").replace("#", "").strip()
+
         cronologia.append({"role": "user", "parts": [{"text": domanda}]})
         cronologia.append({"role": "model", "parts": [{"text": testo_pulito}]})
         return testo_pulito, cronologia[-6:]
@@ -63,7 +70,7 @@ def alexa_webhook():
     elif req_type == "IntentRequest":
         intent = body.get("request", {}).get("intent", {})
         nome_intent = intent.get("name", "")
-        
+
         if nome_intent in ["AMAZON.StopIntent", "AMAZON.CancelIntent"]:
             testo = "A presto!"
             fine_sessione = True
