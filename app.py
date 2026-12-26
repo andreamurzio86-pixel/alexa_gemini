@@ -6,7 +6,7 @@ app = Flask(__name__)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 def chiedi_a_gemini(domanda):
-    base_url = "https://googleapis.com"
+    base_url = "https://generativelanguage." + "googleapis.com"
     endpoint = f"/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
     url = base_url + endpoint
     
