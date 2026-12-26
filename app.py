@@ -5,9 +5,13 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
-def chiedi_a_gemini(domanda):
+@app.route("/ping", methods=["GET"])
+def ping():
+    return "OK", 200
+
+def chiedi_a_gemini(domanda, cronologia):
     if not GEMINI_API_KEY:
-        return "Errore: la chiave API su Render risulta vuota."
+        return "Errore: chiave API mancante.", cronologia
         
     base_url = "https://generativelanguage." + "googleapis.com"
     url = base_url + "/v1beta/models/gemini-3.5-flash-lite:generateContent"
@@ -16,26 +20,43 @@ def chiedi_a_gemini(domanda):
         "Content-Type": "application/json",
         "x-goog-api-key": GEMINI_API_KEY
     }
-    prompt = f"Rispondi in italiano in modo chiaro, conciso e adatto a un assistente vocale (massimo 4 frasi), senza elenchi puntati, asterischi o markdown: {domanda}"
-    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+    
+    istruzioni = (
+        "Sei un assistente vocale su Amazon Echo. Rispondi in italiano in modo chiaro, "
+        "naturale e conciso (massimo 4-5 frasi). Non usare mai elenchi puntati, asterischi, "
+        "cancelletto o simboli markdown perché vengono letti ad alta voce."
+    )
+    
+    contents = []
+    for turno in cronologia[-6:]:
+        contents.append(turno)
+    contents.append({"role": "user", "parts": [{"text": domanda}]})
+    
+    payload = {
+        "system_instruction": {"parts": [{"text": istruzioni}]},
+        "contents": contents
+    }
     
     try:
         res = requests.post(url, headers=headers, json=payload, timeout=9)
         data = res.json()
         if "error" in data:
-            msg = data["error"].get("message", "Errore sconosciuto")
-            print("ERRORE GOOGLE:", msg)
-            return f"Google ha risposto con un errore: {msg}"
+            return f"Errore Google: {data['error'].get('message', '')}", cronologia
         testo = data["candidates"][0]["content"]["parts"][0]["text"]
-        return testo.replace("*", "").replace("#", "")
+        testo_pulito = testo.replace("*", "").replace("#", "").strip()
+        
+        cronologia.append({"role": "user", "parts": [{"text": domanda}]})
+        cronologia.append({"role": "model", "parts": [{"text": testo_pulito}]})
+        return testo_pulito, cronologia[-6:]
     except Exception as e:
-        print("ECCEZIONE:", str(e))
-        return f"Errore tecnico di connessione: {str(e)}"
+        return f"Errore di connessione: {str(e)}", cronologia
 
 @app.route("/alexa", methods=["POST"])
 def alexa_webhook():
     body = request.get_json(silent=True) or {}
     req_type = body.get("request", {}).get("type", "")
+    session_attrs = body.get("session", {}).get("attributes") or {}
+    cronologia = session_attrs.get("cronologia", [])
 
     if req_type == "LaunchRequest":
         testo = "Gemini è pronto. Cosa vuoi chiedermi?"
@@ -49,7 +70,10 @@ def alexa_webhook():
                 if isinstance(slot_data, dict) and slot_data.get("value"):
                     domanda = slot_data.get("value")
                     break
-            testo = chiedi_a_gemini(domanda) if domanda else "Non ho capito la domanda, puoi ripetere?"
+            if domanda:
+                testo, cronologia = chiedi_a_gemini(domanda, cronologia)
+            else:
+                testo = "Non ho capito la domanda, puoi ripetere?"
             fine_sessione = False
         else:
             testo = "A presto!"
@@ -58,13 +82,19 @@ def alexa_webhook():
         testo = "A presto!"
         fine_sessione = True
 
-    return jsonify({
+    risposta = {
         "version": "1.0",
+        "sessionAttributes": {"cronologia": cronologia},
         "response": {
             "outputSpeech": {"type": "PlainText", "text": testo},
             "shouldEndSession": fine_sessione
         }
-    })
+    }
+    if not fine_sessione:
+        risposta["response"]["reprompt"] = {
+            "outputSpeech": {"type": "PlainText", "text": "Vuoi chiedermi qualcos'altro?"}
+        }
+    return jsonify(risposta)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
