@@ -10,7 +10,7 @@ def chiedi_a_gemini(domanda):
         return "Errore: la chiave API su Render risulta vuota."
         
     base_url = "https://generativelanguage." + "googleapis.com"
-    url = base_url + "/v1beta/models/gemini-2.5-flash-lite:generateContent"
+    url = base_url + "/v1beta/models/gemini-3.5-flash-lite:generateContent"
     
     headers = {
         "Content-Type": "application/json",
