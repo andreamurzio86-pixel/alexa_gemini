@@ -61,7 +61,7 @@ def chiedi_a_gemini(domanda, cronologia):
         return "Non sono riuscito a connettermi a Gemini. Riprova.", cronologia
 
 def formatta_voce_gemini(testo):
-    return f'<speak><voice name="Bianca">{testo}</voice></speak>'
+    return f'<speak><voice name="Carla">{testo}</voice></speak>'
 
 @app.route("/alexa", methods=["POST"])
 def alexa_webhook():
