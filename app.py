@@ -7,6 +7,12 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
+MODELLI_DA_PROVARE = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite"
+]
+
 @app.route("/ping", methods=["GET"])
 def ping():
     return "OK", 200
@@ -16,8 +22,6 @@ def chiedi_a_gemini(domanda, cronologia):
         return "Errore: chiave API mancante.", cronologia
         
     base_url = "https://generativelanguage." + "googleapis.com"
-    url = base_url + "/v1beta/models/gemini-3.8-flash:generateContent"
-    
     headers = {
         "Content-Type": "application/json",
         "x-goog-api-key": GEMINI_API_KEY
@@ -45,44 +49,51 @@ def chiedi_a_gemini(domanda, cronologia):
         contents.append(turno)
     contents.append({"role": "user", "parts": [{"text": domanda}]})
     
-    payload = {
-        "system_instruction": {"parts": [{"text": istruzioni}]},
-        "contents": contents,
-        "generationConfig": {
-            "temperature": 0.25,
-            "thinkingConfig": {
-                "thinkingBudget": 1024
-            }
+    ultimo_errore = "Servizio momentaneamente occupato."
+
+    for modello in MODELLI_DA_PROVARE:
+        url = f"{base_url}/v1beta/models/{modello}:generateContent"
+        gen_config = {"temperature": 0.25}
+        if "lite" not in modello:
+            gen_config["thinkingConfig"] = {"thinkingBudget": 512}
+            
+        payload = {
+            "system_instruction": {"parts": [{"text": istruzioni}]},
+            "contents": contents,
+            "generationConfig": gen_config
         }
-    }
-    
-    try:
-        res = requests.post(url, headers=headers, json=payload, timeout=9)
-        data = res.json()
-        if "error" in data:
-            return f"Errore Google: {data['error'].get('message', '')}", cronologia
         
-        parts = data["candidates"][0]["content"]["parts"]
-        testo = ""
-        for p in parts:
-            if "text" in p and not p.get("thought", False):
-                testo += p["text"]
-                
-        testo_pulito = (
-            testo.replace("*", "")
-            .replace("#", "")
-            .replace("&", " e ")
-            .replace("<", "")
-            .replace(">", "")
-            .replace('"', "")
-            .strip()
-        )
-        
-        cronologia.append({"role": "user", "parts": [{"text": domanda}]})
-        cronologia.append({"role": "model", "parts": [{"text": testo_pulito}]})
-        return testo_pulito, cronologia[-10:]
-    except Exception:
-        return "Non sono riuscito a elaborare la risposta in tempo. Riprova.", cronologia
+        try:
+            res = requests.post(url, headers=headers, json=payload, timeout=5.5)
+            data = res.json()
+            if "error" in data:
+                ultimo_errore = data["error"].get("message", "Errore sconosciuto")
+                continue
+            
+            parts = data["candidates"][0]["content"]["parts"]
+            testo = ""
+            for p in parts:
+                if "text" in p and not p.get("thought", False):
+                    testo += p["text"]
+                    
+            testo_pulito = (
+                testo.replace("*", "")
+                .replace("#", "")
+                .replace("&", " e ")
+                .replace("<", "")
+                .replace(">", "")
+                .replace('"', "")
+                .strip()
+            )
+            
+            cronologia.append({"role": "user", "parts": [{"text": domanda}]})
+            cronologia.append({"role": "model", "parts": [{"text": testo_pulito}]})
+            return testo_pulito, cronologia[-10:]
+        except Exception:
+            ultimo_errore = "Connessione lenta, riprova."
+            continue
+
+    return f"Errore Google: {ultimo_errore}", cronologia
 
 def formatta_voce_giorgio(testo):
     return (
