@@ -42,8 +42,7 @@ def cerca_sul_web(query):
                 corpo = r.get("body", "")
                 if titolo or corpo:
                     risultati_testo.append(f"{titolo}: {corpo}")
-        return "
-".join(risultati_testo)
+        return chr(10).join(risultati_testo)
     except Exception:
         return ""
 
@@ -88,10 +87,8 @@ def chiedi_a_gemini(domanda, cronologia):
         
     messaggio_utente = domanda
     if contesto_web:
-        messaggio_utente = f"Domanda dell'utente: {domanda}
-
-Risultati aggiornati dal web:
-{contesto_web}"
+        sep = chr(10) + chr(10)
+        messaggio_utente = f"Domanda dell'utente: {domanda}{sep}Risultati aggiornati dal web:{chr(10)}{contesto_web}"
         
     contents.append({"role": "user", "parts": [{"text": messaggio_utente}]})
     
