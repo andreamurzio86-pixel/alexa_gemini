@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 import requests
 from flask import Flask, request, jsonify
 
@@ -21,9 +22,11 @@ def chiedi_a_gemini(domanda, cronologia):
         "x-goog-api-key": GEMINI_API_KEY
     }
     
+    oggi = datetime.now().strftime("%d/%m/%Y")
     istruzioni = (
-        "Sei un assistente vocale intelligente su Amazon Echo. Rispondi in italiano naturale, "
-        "brillante e colloquiale (massimo 4 frasi). Non usare elenchi puntati, asterischi o markdown."
+        f"Oggi è il {oggi}. Sei un assistente vocale intelligente su Amazon Echo. "
+        "Rispondi in italiano naturale, brillante e colloquiale (massimo 4 frasi). "
+        "Non usare mai elenchi puntati, asterischi, cancelletti, simboli strani o parentesi."
     )
     
     contents = []
@@ -42,13 +45,23 @@ def chiedi_a_gemini(domanda, cronologia):
         if "error" in data:
             return f"Errore Google: {data['error'].get('message', '')}", cronologia
         testo = data["candidates"][0]["content"]["parts"][0]["text"]
-        testo_pulito = testo.replace("*", "").replace("#", "").strip()
+        testo_pulito = (
+            testo.replace("*", "")
+            .replace("#", "")
+            .replace("&", " e ")
+            .replace("<", "")
+            .replace(">", "")
+            .strip()
+        )
         
         cronologia.append({"role": "user", "parts": [{"text": domanda}]})
         cronologia.append({"role": "model", "parts": [{"text": testo_pulito}]})
         return testo_pulito, cronologia[-6:]
     except Exception:
         return "Non sono riuscito a connettermi a Gemini. Riprova.", cronologia
+
+def formatta_voce_gemini(testo):
+    return f'<speak><voice name="Giorgio">{testo}</voice></speak>'
 
 @app.route("/alexa", methods=["POST"])
 def alexa_webhook():
@@ -58,7 +71,7 @@ def alexa_webhook():
     cronologia = session_attrs.get("cronologia", [])
 
     if req_type == "LaunchRequest":
-        testo = "Eccomi, sono pronto. Cosa vuoi chiedermi?"
+        testo = "Eccomi, sono Gemini. Cosa vuoi chiedermi?"
         fine_sessione = False
     elif req_type == "IntentRequest":
         intent = body.get("request", {}).get("intent", {})
@@ -90,13 +103,13 @@ def alexa_webhook():
         "version": "1.0",
         "sessionAttributes": {"cronologia": cronologia},
         "response": {
-            "outputSpeech": {"type": "PlainText", "text": testo},
+            "outputSpeech": {"type": "SSML", "ssml": formatta_voce_gemini(testo)},
             "shouldEndSession": fine_sessione
         }
     }
     if not fine_sessione:
         risposta["response"]["reprompt"] = {
-            "outputSpeech": {"type": "PlainText", "text": "Dimmi pure."}
+            "outputSpeech": {"type": "SSML", "ssml": formatta_voce_gemini("Dimmi pure.")}
         }
     return jsonify(risposta)
 
