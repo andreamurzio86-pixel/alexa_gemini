@@ -3,6 +3,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import requests
 from flask import Flask, request, jsonify
+from ddgs import DDGS
 
 app = Flask(__name__)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -13,16 +14,57 @@ sessione_http.headers.update({
     "x-goog-api-key": GEMINI_API_KEY
 })
 
+PAROLE_RICERCA = (
+    "oggi", "ieri", "domani", "adesso", "ora", "notizie", "meteo", "tempo",
+    "previsioni", "vinto", "risultato", "partita", "classifica", "prezzo",
+    "quotazione", "quanto costa", "cinema", "programmazione", "orari", "chi è",
+    "ultime", "attuale", "attuali", "2026"
+)
+
+PAROLE_COMPLESSE = (
+    "perché", "spiega", "analizza", "confronta", "differenza", "calcola",
+    "secondo te", "opinione", "pro e contro", "vantaggi", "svantaggi",
+    "strategia", "consiglia", "approfondisci", "ragiona", "logica", "storia",
+    "filosofia", "scienza", "economia", "finanza", "tecnologia", "dettaglio"
+)
+
 @app.route("/ping", methods=["GET"])
 def ping():
     return "OK", 200
+
+def cerca_sul_web(query):
+    try:
+        risultati_testo = []
+        with DDGS() as ddgs:
+            risultati = ddgs.text(query, region="it-it", max_results=3)
+            for r in risultati:
+                titolo = r.get("title", "")
+                corpo = r.get("body", "")
+                if titolo or corpo:
+                    risultati_testo.append(f"{titolo}: {corpo}")
+        return "
+".join(risultati_testo)
+    except Exception:
+        return ""
 
 def chiedi_a_gemini(domanda, cronologia):
     if not GEMINI_API_KEY:
         return "Errore: chiave API mancante.", cronologia
         
     base_url = "https://generativelanguage." + "googleapis.com"
-    url = base_url + "/v1beta/models/gemini-3.5-flash-lite:generateContent"
+    testo_min = domanda.lower().strip()
+    
+    serve_ricerca = any(p in testo_min for p in PAROLE_RICERCA)
+    contesto_web = ""
+    if serve_ricerca:
+        contesto_web = cerca_sul_web(domanda)
+    
+    if len(testo_min.split()) >= 9 or any(p in testo_min for p in PAROLE_COMPLESSE):
+        modello, timeout_scelto = "gemini-3.6-flash", 4.5
+    else:
+        modello, timeout_scelto = "gemini-3.5-flash-lite", 3.5
+        
+    url = f"{base_url}/v1beta/models/{modello}:generateContent"
     
     adesso = datetime.now(ZoneInfo("Europe/Rome"))
     giorni = ["lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato", "domenica"]
@@ -32,32 +74,46 @@ def chiedi_a_gemini(domanda, cronologia):
     ora_italiana = adesso.strftime("%H:%M")
 
     istruzioni = (
-        f"Contesto attuale in Italia: oggi è {data_italiana} e sono le {ora_italiana}. "
-        "Ti chiami Giorgio e sei un assistente vocale serio, autorevole, colto e rigoroso. "
+        f"Contesto attuale in Italia (zona Torino/Alpignano): oggi è {data_italiana} e sono le {ora_italiana}. "
+        "Ti chiami Giorgio e sei un consulente e assistente vocale serio, logico e competente. "
         "Rispondi in italiano andando subito al punto con precisione e chiarezza (massimo 3-4 frasi). "
-        "Evita battute, esclamazioni o chiacchiere inutili. "
+        "Se ti vengono forniti risultati dal web, usali come fonte primaria per rispondere in modo aggiornato. "
+        "Se neanche i risultati web contengono il dato esatto, dichiaralo con onestà senza inventare. "
         "Non usare mai tag XML, elenchi puntati, asterischi, cancelletti o simboli speciali."
     )
     
     contents = []
-    for turno in cronologia[-6:]:
+    for turno in cronologia[-8:]:
         contents.append(turno)
-    contents.append({"role": "user", "parts": [{"text": domanda}]})
+        
+    messaggio_utente = domanda
+    if contesto_web:
+        messaggio_utente = f"Domanda dell'utente: {domanda}
+
+Risultati aggiornati dal web:
+{contesto_web}"
+        
+    contents.append({"role": "user", "parts": [{"text": messaggio_utente}]})
     
     payload = {
         "system_instruction": {"parts": [{"text": istruzioni}]},
         "contents": contents,
         "generationConfig": {
             "temperature": 0.2,
-            "maxOutputTokens": 250
+            "maxOutputTokens": 300
         }
     }
     
     try:
-        res = sessione_http.post(url, json=payload, timeout=7)
+        res = sessione_http.post(url, json=payload, timeout=timeout_scelto)
         data = res.json()
         if "error" in data:
-            return f"Errore Google: {data['error'].get('message', '')}", cronologia
+            if modello != "gemini-3.5-flash-lite":
+                url_fallback = f"{base_url}/v1beta/models/gemini-3.5-flash-lite:generateContent"
+                res = sessione_http.post(url_fallback, json=payload, timeout=3.0)
+                data = res.json()
+            if "error" in data:
+                return f"Errore Google: {data['error'].get('message', '')}", cronologia
         
         testo = data["candidates"][0]["content"]["parts"][0]["text"]
         testo_pulito = (
@@ -72,9 +128,9 @@ def chiedi_a_gemini(domanda, cronologia):
         
         cronologia.append({"role": "user", "parts": [{"text": domanda}]})
         cronologia.append({"role": "model", "parts": [{"text": testo_pulito}]})
-        return testo_pulito, cronologia[-6:]
+        return testo_pulito, cronologia[-8:]
     except Exception:
-        return "Non sono riuscito a connettermi in tempo. Riprova.", cronologia
+        return "Non sono riuscito a elaborare la risposta in tempo. Riprova.", cronologia
 
 def formatta_voce_giorgio(testo):
     return (
@@ -110,7 +166,11 @@ def alexa_webhook():
                     domanda = slot_data.get("value")
                     break
             if domanda:
-                testo, cronologia = chiedi_a_gemini(domanda, cronologia)
+                if any(cmd in domanda.lower() for cmd in ["reset", "azzera memoria", "nuovo argomento", "dimentica tutto"]):
+                    cronologia = []
+                    testo = "Memoria azzerata. Dimmi il nuovo argomento."
+                else:
+                    testo, cronologia = chiedi_a_gemini(domanda, cronologia)
             else:
                 testo = "Non ho compreso la domanda. Puoi ripetere?"
             fine_sessione = False
