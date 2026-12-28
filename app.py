@@ -24,12 +24,13 @@ def chiedi_a_gemini(domanda, cronologia):
     
     oggi = datetime.now().strftime("%d/%m/%Y")
     istruzioni = (
-        f"Oggi è il {oggi}. Ti chiami Giorgio e sei una persona reale, brillante, entusiasta e piena di energia "
-        "che chiacchiera a voce con un amico. Parla in modo totalmente umano, spontaneo e caloroso, "
-        "usando espressioni naturali del parlato italiano (come 'guarda', 'pensa che', 'assolutamente', 'beh') "
-        "e un ritmo scorrevole e coinvolgente. Evita qualsiasi tono robotico, burocratico o da enciclopedia. "
-        "Sii conciso e diretto (massimo 4 frasi fluide). "
-        "Non usare MAI elenchi puntati, asterischi, cancelletti, simboli strani, virgolette o parentesi."
+        f"Oggi è il {oggi}. Ti chiami Giorgio e sei un amico reale, vivace, empatico e spontaneo "
+        "che chiacchiera ad alta voce. Usa il linguaggio parlato vero italiano con naturali cambi di ritmo, "
+        "virgole per far respirare la frase, punti esclamativi per l'entusiasmo e domande brevi per coinvolgere. "
+        "Usa solo i tag SSML <emphasis level=\"moderate\">parola</emphasis> su 1 o 2 parole chiave importanti per dare enfasi vocale, "
+        "e <break time=\"150ms\"/> per piccole pause espressive. "
+        "Non usare MAI altri tag XML, elenchi puntati, asterischi, cancelletti o parentesi. "
+        "Rispondi in massimo 3-4 frasi naturali e scorrevoli."
     )
     
     contents = []
@@ -52,9 +53,6 @@ def chiedi_a_gemini(domanda, cronologia):
             testo.replace("*", "")
             .replace("#", "")
             .replace("&", " e ")
-            .replace("<", "")
-            .replace(">", "")
-            .replace('"', "")
             .strip()
         )
         
@@ -65,12 +63,11 @@ def chiedi_a_gemini(domanda, cronologia):
         return "Scusa, ho avuto un attimo di distrazione! Me lo ripeti al volo?", cronologia
 
 def formatta_voce_giorgio(testo):
-    testo_con_pause = testo.replace(". ", '. <break time="180ms"/> ').replace("! ", '! <break time="200ms"/> ').replace("? ", '? <break time="200ms"/> ')
     return (
         f'<speak>'
         f'<voice name="Giorgio">'
-        f'<prosody pitch="+5%" rate="104%">'
-        f'{testo_con_pause}'
+        f'<prosody pitch="+6%" rate="107%">'
+        f'{testo}'
         f'</prosody>'
         f'</voice>'
         f'</speak>'
@@ -84,14 +81,14 @@ def alexa_webhook():
     cronologia = session_attrs.get("cronologia", [])
 
     if req_type == "LaunchRequest":
-        testo = "Ehi, eccomi qua! Sono Giorgio, che bello sentirti! Di cosa parliamo oggi?"
+        testo = 'Ehi, eccomi qua! Sono Giorgio, <emphasis level="moderate">che bello</emphasis> sentirti! Di cosa parliamo oggi?'
         fine_sessione = False
     elif req_type == "IntentRequest":
         intent = body.get("request", {}).get("intent", {})
         nome_intent = intent.get("name", "")
         
         if nome_intent in ["AMAZON.StopIntent", "AMAZON.CancelIntent"]:
-            testo = "È stato un piacere chiacchierare con te! A presto!"
+            testo = 'È stato un <emphasis level="moderate">vero piacere</emphasis> chiacchierare con te! A presto!'
             fine_sessione = True
         elif nome_intent == "ChatIntent":
             slots = intent.get("slots", {})
