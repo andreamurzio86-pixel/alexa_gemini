@@ -1,5 +1,6 @@
 import os
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import requests
 from flask import Flask, request, jsonify
 
@@ -22,15 +23,20 @@ def chiedi_a_gemini(domanda, cronologia):
         "x-goog-api-key": GEMINI_API_KEY
     }
     
-    oggi = datetime.now().strftime("%d/%m/%Y")
+    adesso = datetime.now(ZoneInfo("Europe/Rome"))
+    giorni = ["lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato", "domenica"]
+    mesi = ["", "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"]
+    giorno_settimana = giorni[adesso.weekday()]
+    data_italiana = f"{giorno_settimana} {adesso.day} {mesi[adesso.month]} {adesso.year}"
+    ora_italiana = adesso.strftime("%H:%M")
+
     istruzioni = (
-        f"Oggi è il {oggi}. Ti chiami Giorgio e sei un amico reale, vivace, empatico e spontaneo "
-        "che chiacchiera ad alta voce. Usa il linguaggio parlato vero italiano con naturali cambi di ritmo, "
-        "virgole per far respirare la frase, punti esclamativi per l'entusiasmo e domande brevi per coinvolgere. "
-        "Usa solo i tag SSML <emphasis level=\"moderate\">parola</emphasis> su 1 o 2 parole chiave importanti per dare enfasi vocale, "
-        "e <break time=\"150ms\"/> per piccole pause espressive. "
-        "Non usare MAI altri tag XML, elenchi puntati, asterischi, cancelletti o parentesi. "
-        "Rispondi in massimo 3-4 frasi naturali e scorrevoli."
+        f"Informazioni attuali: in Italia oggi è {data_italiana} e sono le {ora_italiana}. "
+        "Sei un assistente intelligente, serio, autorevole e rigoroso. "
+        "Rispondi in modo oggettivo, corretto e preciso in italiano, andando subito al punto (massimo 3-4 frasi). "
+        "Evita qualsiasi battuta, esclamazione forzata, colloquialismo eccessivo o riempitivo inutile. "
+        "Se non conosci un dato aggiornato con certezza, dichiaralo chiaramente senza inventare. "
+        "Non usare mai tag XML, elenchi puntati, asterischi, cancelletti o simboli speciali."
     )
     
     contents = []
@@ -40,7 +46,10 @@ def chiedi_a_gemini(domanda, cronologia):
     
     payload = {
         "system_instruction": {"parts": [{"text": istruzioni}]},
-        "contents": contents
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.2
+        }
     }
     
     try:
@@ -53,6 +62,9 @@ def chiedi_a_gemini(domanda, cronologia):
             testo.replace("*", "")
             .replace("#", "")
             .replace("&", " e ")
+            .replace("<", "")
+            .replace(">", "")
+            .replace('"', "")
             .strip()
         )
         
@@ -60,15 +72,13 @@ def chiedi_a_gemini(domanda, cronologia):
         cronologia.append({"role": "model", "parts": [{"text": testo_pulito}]})
         return testo_pulito, cronologia[-6:]
     except Exception:
-        return "Scusa, ho avuto un attimo di distrazione! Me lo ripeti al volo?", cronologia
+        return "Non sono riuscito a connettermi al servizio. Riprova.", cronologia
 
 def formatta_voce_giorgio(testo):
     return (
         f'<speak>'
         f'<voice name="Giorgio">'
-        f'<prosody pitch="+6%" rate="107%">'
         f'{testo}'
-        f'</prosody>'
         f'</voice>'
         f'</speak>'
     )
@@ -81,14 +91,14 @@ def alexa_webhook():
     cronologia = session_attrs.get("cronologia", [])
 
     if req_type == "LaunchRequest":
-        testo = 'Ehi, eccomi qua! Sono Giorgio, <emphasis level="moderate">che bello</emphasis> sentirti! Di cosa parliamo oggi?'
+        testo = "Buongiorno, sono pronto. Qual è la tua domanda?"
         fine_sessione = False
     elif req_type == "IntentRequest":
         intent = body.get("request", {}).get("intent", {})
         nome_intent = intent.get("name", "")
         
         if nome_intent in ["AMAZON.StopIntent", "AMAZON.CancelIntent"]:
-            testo = 'È stato un <emphasis level="moderate">vero piacere</emphasis> chiacchierare con te! A presto!'
+            testo = "Arrivederci."
             fine_sessione = True
         elif nome_intent == "ChatIntent":
             slots = intent.get("slots", {})
@@ -100,13 +110,13 @@ def alexa_webhook():
             if domanda:
                 testo, cronologia = chiedi_a_gemini(domanda, cronologia)
             else:
-                testo = "Scusa, mi sono perso un pezzo! Me lo ridici?"
+                testo = "Non ho compreso la domanda. Puoi ripetere?"
             fine_sessione = False
         else:
-            testo = "Sai che non ho afferrato bene? Prova a dirmelo in un altro modo!"
+            testo = "Formula nuovamente la domanda."
             fine_sessione = False
     else:
-        testo = "Ciao, a presto!"
+        testo = "Arrivederci."
         fine_sessione = True
 
     risposta = {
@@ -119,7 +129,7 @@ def alexa_webhook():
     }
     if not fine_sessione:
         risposta["response"]["reprompt"] = {
-            "outputSpeech": {"type": "SSML", "ssml": formatta_voce_giorgio("Sono qui eh, dimmi pure!")}
+            "outputSpeech": {"type": "SSML", "ssml": formatta_voce_giorgio("Resto in ascolto.")}
         }
     return jsonify(risposta)
 
