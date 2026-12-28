@@ -51,12 +51,14 @@ def chiedi_a_gemini(domanda, cronologia):
     
     ultimo_errore = "Servizio momentaneamente occupato."
 
-    for modello in MODELLI_DA_PROVARE:
+    for idx, modello in enumerate(MODELLI_DA_PROVARE):
         url = f"{base_url}/v1beta/models/{modello}:generateContent"
         gen_config = {"temperature": 0.25}
-        if "lite" not in modello:
+        if idx == 0:
             gen_config["thinkingConfig"] = {"thinkingBudget": 512}
             
+        timeout_corrente = 2.8 if idx < 2 else 2.2
+        
         payload = {
             "system_instruction": {"parts": [{"text": istruzioni}]},
             "contents": contents,
@@ -64,7 +66,7 @@ def chiedi_a_gemini(domanda, cronologia):
         }
         
         try:
-            res = requests.post(url, headers=headers, json=payload, timeout=5.5)
+            res = requests.post(url, headers=headers, json=payload, timeout=timeout_corrente)
             data = res.json()
             if "error" in data:
                 ultimo_errore = data["error"].get("message", "Errore sconosciuto")
