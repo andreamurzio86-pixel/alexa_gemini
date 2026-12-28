@@ -16,7 +16,7 @@ def chiedi_a_gemini(domanda, cronologia):
         return "Errore: chiave API mancante.", cronologia
         
     base_url = "https://generativelanguage." + "googleapis.com"
-    url = base_url + "/v1beta/models/gemini-3.5-flash-lite:generateContent"
+    url = base_url + "/v1beta/models/gemini-3.8-flash:generateContent"
     
     headers = {
         "Content-Type": "application/json",
@@ -31,16 +31,17 @@ def chiedi_a_gemini(domanda, cronologia):
     ora_italiana = adesso.strftime("%H:%M")
 
     istruzioni = (
-        f"Informazioni attuali: in Italia oggi è {data_italiana} e sono le {ora_italiana}. "
-        "Sei un assistente intelligente, serio, autorevole e rigoroso. "
-        "Rispondi in modo oggettivo, corretto e preciso in italiano, andando subito al punto (massimo 3-4 frasi). "
-        "Evita qualsiasi battuta, esclamazione forzata, colloquialismo eccessivo o riempitivo inutile. "
-        "Se non conosci un dato aggiornato con certezza, dichiaralo chiaramente senza inventare. "
+        f"Contesto attuale in Italia: oggi è {data_italiana} e sono esattamente le {ora_italiana}. "
+        "Ti chiami Giorgio e sei un analista e assistente vocale di altissimo livello: colto, logico, "
+        "profondo, serio e preciso. Quando rispondi, vai subito al cuore del problema con ragionamento "
+        "strutturato, rigore fattuale e grande chiarezza espositiva (massimo 4-5 frasi dense di valore). "
+        "Evita banalità, frasi fatte, esclamazioni o chiacchiere inutili. "
+        "Se una domanda richiede calcoli, logica o confronti, ragiona con attenzione prima di rispondere. "
         "Non usare mai tag XML, elenchi puntati, asterischi, cancelletti o simboli speciali."
     )
     
     contents = []
-    for turno in cronologia[-6:]:
+    for turno in cronologia[-10:]:
         contents.append(turno)
     contents.append({"role": "user", "parts": [{"text": domanda}]})
     
@@ -48,7 +49,10 @@ def chiedi_a_gemini(domanda, cronologia):
         "system_instruction": {"parts": [{"text": istruzioni}]},
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.2
+            "temperature": 0.25,
+            "thinkingConfig": {
+                "thinkingBudget": 1024
+            }
         }
     }
     
@@ -57,7 +61,13 @@ def chiedi_a_gemini(domanda, cronologia):
         data = res.json()
         if "error" in data:
             return f"Errore Google: {data['error'].get('message', '')}", cronologia
-        testo = data["candidates"][0]["content"]["parts"][0]["text"]
+        
+        parts = data["candidates"][0]["content"]["parts"]
+        testo = ""
+        for p in parts:
+            if "text" in p and not p.get("thought", False):
+                testo += p["text"]
+                
         testo_pulito = (
             testo.replace("*", "")
             .replace("#", "")
@@ -70,9 +80,9 @@ def chiedi_a_gemini(domanda, cronologia):
         
         cronologia.append({"role": "user", "parts": [{"text": domanda}]})
         cronologia.append({"role": "model", "parts": [{"text": testo_pulito}]})
-        return testo_pulito, cronologia[-6:]
+        return testo_pulito, cronologia[-10:]
     except Exception:
-        return "Non sono riuscito a connettermi al servizio. Riprova.", cronologia
+        return "Non sono riuscito a elaborare la risposta in tempo. Riprova.", cronologia
 
 def formatta_voce_giorgio(testo):
     return (
