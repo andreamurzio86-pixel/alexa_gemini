@@ -70,9 +70,9 @@ def chiedi_a_gemini(domanda, cronologia):
 
     t0 = time.monotonic()
     try:
-        res = sessione_http.post(url, json=payload, timeout=(1.5, 4.5))
+res = sessione_http.post(url, json=payload, timeout=(2.0, 7.0))
         elapsed = time.monotonic() - t0
-        app.logger.info("Gemini latency: %.2fs (HTTP %s)", elapsed, res.status_code)
+       print(f"Gemini latency: {elapsed:.2f}s (HTTP {res.status_code})", flush=True)
 
         data = res.json()
         if "error" in data:
