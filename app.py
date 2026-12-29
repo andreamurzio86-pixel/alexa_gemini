@@ -95,3 +95,80 @@ def chiedi_a_gemini(domanda: str, cronologia: list[dict]) -> tuple[str, list[dic
 
     print(
         f"Gemini req: model={GEMINI_MODEL} chars={len(domanda)} hist={len(cronologia[-2:])}",
+        flush=True,
+    )
+
+    t0 = time.monotonic()
+    try:
+        res = SESSIONE_HTTP.post(
+            url, headers=headers, json=payload, timeout=(1.5, 5.5)
+        )
+        elapsed = time.monotonic() - t0
+        print(
+            f"Gemini latency: {elapsed:.2f}s (HTTP {res.status_code})",
+            flush=True,
+        )
+
+        data = res.json() if res.content else {}
+
+        if res.status_code != 200 or "error" in data:
+            print(f"Errore API Gemini: {res.text[:500]}", flush=True)
+            return "Servizio momentaneamente non disponibile. Riprova.", cronologia
+
+        candidati = data.get("candidates") or []
+        parti = (
+            (candidati[0].get("content") or {}).get("parts") or []
+            if candidati
+            else []
+        )
+        testo = "".join(
+            p.get("text", "") for p in parti if isinstance(p, dict)
+        ).strip()
+        if not testo:
+            return "Non ho trovato una risposta breve. Riprova.", cronologia
+
+        nuova_cronologia = contents + [
+            {"role": "model", "parts": [{"text": testo}]}
+        ]
+        return testo, nuova_cronologia[-2:]
+
+    except requests.Timeout:
+        elapsed = time.monotonic() - t0
+        print(f"WARNING: Gemini timeout dopo {elapsed:.2f}s", flush=True)
+        return "Risposta troppo lenta, riprova con una domanda più breve.", cronologia
+    except Exception as exc:
+        elapsed = time.monotonic() - t0
+        print(f"ERROR: eccezione Gemini dopo {elapsed:.2f}s: {exc}", flush=True)
+        return "Errore temporaneo del servizio. Riprova.", cronologia
+
+
+@app.route("/alexa", methods=["POST"])
+def alexa_webhook():
+    body = request.get_json(silent=True) or {}
+    req = body.get("request") or {}
+    req_type = req.get("type", "")
+
+    if req_type == "LaunchRequest":
+        return risposta_alexa("Ciao, sono Giorgio. Dimmi pure.", end_session=False)
+
+    if req_type == "SessionEndedRequest":
+        return jsonify({"version": "1.0", "response": {"shouldEndSession": True}})
+
+    intent_name = ((req.get("intent") or {}).get("name")) or ""
+    if intent_name in ("AMAZON.StopIntent", "AMAZON.CancelIntent"):
+        return risposta_alexa("A presto.", end_session=True)
+
+    domanda = estrai_testo_slot(body)
+    if not domanda:
+        return risposta_alexa("Non ho sentito la domanda, riprova.", end_session=False)
+
+    session_id = (
+        ((body.get("session") or {}).get("sessionId"))
+        or request.remote_addr
+        or "default"
+    )
+    cronologia = SESSIONI.get(session_id, [])
+    risposta, nuova_cronologia = chiedi_a_gemini(domanda, cronologia)
+    SESSIONI[session_id] = nuova_cronologia
+
+    return risposta_alexa(risposta, end_session=False)
