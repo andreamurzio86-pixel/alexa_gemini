@@ -1,81 +1,75 @@
-import html
 import os
 import re
 import time
-from datetime import datetime
-from zoneinfo import ZoneInfo
 import requests
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
+# Configurazione tramite variabili d'ambiente su Render
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite")
+
+# Sessione HTTP persistente per ridurre il tempo di handshake TLS
 sessione_http = requests.Session()
-sessione_http.headers.update({
-    "Content-Type": "application/json",
-    "x-goog-api-key": GEMINI_API_KEY,
-})
-
-GIORNI = ["lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato", "domenica"]
-MESI = [
-    "", "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno",
-    "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre",
-]
-
-
-@app.route("/ping", methods=["GET"])
-def ping():
-    return "OK", 200
-
-
-def costruisci_istruzioni():
-    adesso = datetime.now(ZoneInfo("Europe/Rome"))
-    data_it = f"{GIORNI[adesso.weekday()]} {adesso.day} {MESI[adesso.month]} {adesso.year}"
-    ora_it = adesso.strftime("%H:%M")
-    return (
-        f"Data/ora: {data_it}, {ora_it} (Torino/Alpignano). Sei Giorgio, consulente vocale "
-        "serio, lucido e sintetico. Rispondi in italiano in massimo 2-3 frasi brevi, "
-        "senza premesse, elenchi, asterischi, cancelletti, simboli speciali o tag XML. "
-        "Se non hai dati in tempo reale, dillo in una frase."
-    )
-
 
 def pulisci_testo_ssml(testo):
-    testo = re.sub(r"[*#`<>]", "", testo)
+    """Rimuove caratteri che possono rompere la sintassi XML/SSML di Alexa."""
+    if not testo:
+        return ""
+    testo = re.sub(r"[*_`#]", "", testo)
+    testo = testo.replace("&", " e ").replace("<", "").replace(">", "")
     testo = re.sub(r"\s+", " ", testo).strip()
-    return html.escape(testo, quote=False)
+    return testo
 
+def formatta_ssml(testo):
+    """Avvolge il testo nel tag SSML usando la voce Giorgio."""
+    testo_pulito = pulisci_testo_ssml(testo)
+    return f'<speak><voice name="Giorgio">{testo_pulito}</voice></speak>'
 
 def chiedi_a_gemini(domanda, cronologia):
+    """Invia la domanda a Gemini e restituisce (risposta, nuova_cronologia)."""
     if not GEMINI_API_KEY:
-        return "Errore: chiave API mancante.", cronologia
+        print("ERRORE: GEMINI_API_KEY non impostata.", flush=True)
+        return "Chiave API mancante. Controlla la configurazione su Render.", cronologia
 
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent"
+        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
     )
 
-    contents = list(cronologia[-4:])
-    contents.append({"role": "user", "parts": [{"text": domanda}]})
+    # Mantiene solo gli ultimi 2 scambi per ridurre i token in ingresso e velocizzare
+    contents = list(cronologia[-2:]) if cronologia else []
+    contents.append({
+        "role": "user",
+        "parts": [{"text": domanda}]
+    })
 
     payload = {
-        "system_instruction": {"parts": [{"text": costruisci_istruzioni()}]},
+        "system_instruction": {
+            "parts": [{
+                "text": (
+                    "Ti chiami Giorgio e sei un assistente vocale su Alexa. "
+                    "Rispondi in italiano, in modo chiaro, diretto e conciso (massimo 2 frasi)."
+                )
+            }]
+        },
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 150,
-        },
+            "maxOutputTokens": 120,
+            "temperature": 0.7
+        }
     }
 
     t0 = time.monotonic()
     try:
-res = sessione_http.post(url, json=payload, timeout=(2.0, 7.0))
+        res = sessione_http.post(url, json=payload, timeout=(2.0, 7.0))
         elapsed = time.monotonic() - t0
-       print(f"Gemini latency: {elapsed:.2f}s (HTTP {res.status_code})", flush=True)
+        print(f"Gemini latency: {elapsed:.2f}s (HTTP {res.status_code})", flush=True)
 
         data = res.json()
         if "error" in data:
+            print(f"Errore API Gemini: {data['error']}", flush=True)
             return "Errore nella risposta di Gemini. Riprova.", cronologia
 
         candidati = data.get("candidates") or []
@@ -86,77 +80,89 @@ res = sessione_http.post(url, json=payload, timeout=(2.0, 7.0))
 
         testo_pulito = pulisci_testo_ssml(testo)
         nuova_cronologia = contents + [{"role": "model", "parts": [{"text": testo_pulito}]}]
-        return testo_pulito, nuova_cronologia[-4:]
+        return testo_pulito, nuova_cronologia[-2:]
     except requests.Timeout:
-        app.logger.warning("Gemini timeout dopo %.2fs", time.monotonic() - t0)
+        print(f"WARNING: Gemini timeout dopo {time.monotonic() - t0:.2f}s", flush=True)
         return "Risposta troppo lenta, riprova con una domanda più breve.", cronologia
     except Exception as exc:
-        app.logger.exception("Errore chiamata Gemini: %s", exc)
+        print(f"ERRORE chiamata Gemini: {exc}", flush=True)
         return "Errore temporaneo del servizio. Riprova.", cronologia
 
+def costruisci_risposta_alexa(testo, session_attributes=None, end_session=False):
+    """Costruisce il JSON di risposta standard per Amazon Alexa."""
+    return jsonify({
+        "version": "1.0",
+        "sessionAttributes": session_attributes or {},
+        "response": {
+            "outputSpeech": {
+                "type": "SSML",
+                "ssml": formatta_ssml(testo)
+            },
+            "reprompt": {
+                "outputSpeech": {
+                    "type": "SSML",
+                    "ssml": formatta_ssml("Vuoi chiedermi qualcos'altro?")
+                }
+            },
+            "shouldEndSession": end_session
+        }
+    })
 
-def formatta_ssml(testo):
-    return f'<speak><voice name="Giorgio">{pulisci_testo_ssml(testo)}</voice></speak>'
-
+@app.route("/", methods=["GET", "HEAD"])
+def health_check():
+    """Rotta per il controllo di stato di Render (evita 404 nei log)."""
+    return "OK", 200
 
 @app.route("/alexa", methods=["POST"])
 def alexa_webhook():
-    body = request.get_json(silent=True) or {}
-    req = body.get("request") or {}
-    req_type = req.get("type", "")
-    session_attrs = (body.get("session") or {}).get("attributes") or {}
-    cronologia = session_attrs.get("cronologia") or []
+    req = request.get_json(silent=True) or {}
+    req_type = req.get("request", {}).get("type", "")
+    session = req.get("session", {})
+    session_attributes = session.get("attributes") or {}
+    cronologia = session_attributes.get("cronologia", [])
 
     if req_type == "LaunchRequest":
-        testo = "Buongiorno, sono pronto. Qual è la tua domanda?"
-        fine_sessione = False
-    elif req_type == "IntentRequest":
-        intent = req.get("intent") or {}
-        nome_intent = intent.get("name", "")
+        return costruisci_risposta_alexa(
+            "Ciao, sono Giorgio. Cosa vuoi sapere?",
+            session_attributes={"cronologia": []}
+        )
 
-        if nome_intent in ("AMAZON.StopIntent", "AMAZON.CancelIntent"):
-            testo = "Arrivederci."
-            fine_sessione = True
-        elif nome_intent == "ChatIntent":
-            slots = intent.get("slots") or {}
-            domanda = ""
-            for slot_data in slots.values():
-                if isinstance(slot_data, dict) and slot_data.get("value"):
-                    domanda = str(slot_data["value"]).strip()
-                    break
+    if req_type == "IntentRequest":
+        intent = req.get("request", {}).get("intent", {})
+        intent_name = intent.get("name", "")
 
-            if not domanda:
-                testo = "Non ho compreso la domanda. Puoi ripetere?"
-            elif any(
-                cmd in domanda.lower()
-                for cmd in ("reset", "azzera memoria", "nuovo argomento", "dimentica tutto")
-            ):
-                cronologia = []
-                testo = "Memoria azzerata. Dimmi il nuovo argomento."
-            else:
-                testo, cronologia = chiedi_a_gemini(domanda, cronologia)
-            fine_sessione = False
-        else:
-            testo = "Formula nuovamente la domanda."
-            fine_sessione = False
-    else:
-        testo = "Arrivederci."
-        fine_sessione = True
+        if intent_name in ("AMAZON.StopIntent", "AMAZON.CancelIntent"):
+            return costruisci_risposta_alexa("A presto!", end_session=True)
 
-    risposta = {
-        "version": "1.0",
-        "sessionAttributes": {"cronologia": cronologia},
-        "response": {
-            "outputSpeech": {"type": "SSML", "ssml": formatta_ssml(testo)},
-            "shouldEndSession": fine_sessione,
-        },
-    }
-    if not fine_sessione:
-        risposta["response"]["reprompt"] = {
-            "outputSpeech": {"type": "SSML", "ssml": formatta_ssml("Resto in ascolto.")}
-        }
-    return jsonify(risposta)
+        if intent_name == "AMAZON.HelpIntent":
+            return costruisci_risposta_alexa(
+                "Puoi farmi qualsiasi domanda e ti risponderò subito.",
+                session_attributes=session_attributes
+            )
 
+        # Estrae il testo della domanda dallo slot (adatta il nome slot se diverso)
+        slots = intent.get("slots", {})
+        domanda = ""
+        for slot_val in slots.values():
+            if isinstance(slot_val, dict) and slot_val.get("value"):
+                domanda = slot_val["value"]
+                break
+
+        if not domanda:
+            return costruisci_risposta_alexa(
+                "Non ho capito la domanda, puoi ripetere?",
+                session_attributes=session_attributes
+            )
+
+        risposta, nuova_cronologia = chiedi_a_gemini(domanda, cronologia)
+        session_attributes["cronologia"] = nuova_cronologia
+        return costruisci_risposta_alexa(risposta, session_attributes=session_attributes)
+
+    if req_type == "SessionEndedRequest":
+        return "", 200
+
+    return costruisci_risposta_alexa("Richiesta non supportata.", end_session=True)
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
