@@ -96,7 +96,7 @@ def chiedi_a_gemini(domanda, cronologia):
 
 
 def formatta_ssml(testo):
-    return f"<speak>{pulisci_testo_ssml(testo)}</speak>"
+    return f'<speak><voice name="Giorgio">{pulisci_testo_ssml(testo)}</voice></speak>'
 
 
 @app.route("/alexa", methods=["POST"])
