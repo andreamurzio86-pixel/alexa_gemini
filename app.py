@@ -8,9 +8,21 @@ from flask import Flask, jsonify, request
 app = Flask(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-if GEMINI_MODEL.startswith("models/"):
-    GEMINI_MODEL = GEMINI_MODEL[len("models/") :]
+
+
+def _normalizza_modello(nome: str) -> str:
+    nome = (nome or "").strip()
+    if nome.startswith("models/"):
+        return nome[len("models/") :]
+    return nome
+
+
+GEMINI_MODEL = _normalizza_modello(
+    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+)
+GEMINI_FALLBACK_MODEL = _normalizza_modello(
+    os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
+)
 
 SYSTEM_PROMPT = (
     "Sei Giorgio, un assistente vocale italiano. Rispondi in modo diretto, "
@@ -75,45 +87,33 @@ def _costruisci_payload(contents: list[dict]) -> dict:
     }
 
 
-def chiedi_a_gemini(domanda: str, cronologia: list[dict]) -> tuple[str, list[dict]]:
-    if not GEMINI_API_KEY:
-        return "Chiave API Gemini non configurata.", cronologia
-
+def _chiama_modello(modello: str, payload: dict) -> tuple[str | None, str]:
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent"
+        f"{modello}:generateContent"
     )
     headers = {
         "x-goog-api-key": GEMINI_API_KEY,
         "Content-Type": "application/json",
     }
 
-    contents = list(cronologia[-2:]) + [
-        {"role": "user", "parts": [{"text": domanda}]}
-    ]
-    payload = _costruisci_payload(contents)
-
-    print(
-        f"Gemini req: model={GEMINI_MODEL} chars={len(domanda)} hist={len(cronologia[-2:])}",
-        flush=True,
-    )
-
     t0 = time.monotonic()
     try:
         res = SESSIONE_HTTP.post(
-            url, headers=headers, json=payload, timeout=(1.5, 5.5)
+            url, headers=headers, json=payload, timeout=(3.0, 15.0)
         )
         elapsed = time.monotonic() - t0
         print(
-            f"Gemini latency: {elapsed:.2f}s (HTTP {res.status_code})",
+            f"Gemini latency: {elapsed:.2f}s (model={modello}, HTTP {res.status_code})",
             flush=True,
         )
 
         data = res.json() if res.content else {}
-
         if res.status_code != 200 or "error" in data:
-            print(f"Errore API Gemini: {res.text[:500]}", flush=True)
-            return "Servizio momentaneamente non disponibile. Riprova.", cronologia
+            print(
+                f"Errore API Gemini ({modello}): {res.text[:500]}", flush=True
+            )
+            return None, "Servizio momentaneamente non disponibile. Riprova."
 
         candidati = data.get("candidates") or []
         parti = (
@@ -125,21 +125,49 @@ def chiedi_a_gemini(domanda: str, cronologia: list[dict]) -> tuple[str, list[dic
             p.get("text", "") for p in parti if isinstance(p, dict)
         ).strip()
         if not testo:
-            return "Non ho trovato una risposta breve. Riprova.", cronologia
-
-        nuova_cronologia = contents + [
-            {"role": "model", "parts": [{"text": testo}]}
-        ]
-        return testo, nuova_cronologia[-2:]
+            return None, "Non ho trovato una risposta breve. Riprova."
+        return testo, ""
 
     except requests.Timeout:
         elapsed = time.monotonic() - t0
-        print(f"WARNING: Gemini timeout dopo {elapsed:.2f}s", flush=True)
-        return "Risposta troppo lenta, riprova con una domanda più breve.", cronologia
+        print(
+            f"WARNING: Gemini timeout dopo {elapsed:.2f}s (model={modello})",
+            flush=True,
+        )
+        return None, "Risposta troppo lenta, riprova con una domanda più breve."
     except Exception as exc:
         elapsed = time.monotonic() - t0
-        print(f"ERROR: eccezione Gemini dopo {elapsed:.2f}s: {exc}", flush=True)
-        return "Errore temporaneo del servizio. Riprova.", cronologia
+        print(
+            f"ERROR: eccezione Gemini dopo {elapsed:.2f}s (model={modello}): {exc}",
+            flush=True,
+        )
+        return None, "Errore temporaneo del servizio. Riprova."
+
+
+def chiedi_a_gemini(domanda: str, cronologia: list[dict]) -> tuple[str, list[dict]]:
+    if not GEMINI_API_KEY:
+        return "Chiave API Gemini non configurata.", cronologia
+
+    contents = list(cronologia[-2:]) + [
+        {"role": "user", "parts": [{"text": domanda}]}
+    ]
+    payload = _costruisci_payload(contents)
+
+    print(
+        f"Gemini req: model={GEMINI_MODEL} fallback={GEMINI_FALLBACK_MODEL} chars={len(domanda)} hist={len(cronologia[-2:])}",
+        flush=True,
+    )
+
+    testo, msg_errore = _chiama_modello(GEMINI_MODEL, payload)
+    if testo is None and GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+        print(f"Tentativo fallback su {GEMINI_FALLBACK_MODEL}...", flush=True)
+        testo, msg_errore = _chiama_modello(GEMINI_FALLBACK_MODEL, payload)
+
+    if testo is None:
+        return msg_errore or "Servizio non disponibile.", cronologia
+
+    nuova_cronologia = contents + [{"role": "model", "parts": [{"text": testo}]}]
+    return testo, nuova_cronologia[-2:]
 
 
 @app.route("/alexa", methods=["POST"])
