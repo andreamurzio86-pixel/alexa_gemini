@@ -1,4 +1,6 @@
+import html
 import os
+import re
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -39,6 +41,12 @@ def costruisci_istruzioni():
     )
 
 
+def pulisci_testo_ssml(testo):
+    testo = re.sub(r"[*#`<>]", "", testo)
+    testo = re.sub(r"\s+", " ", testo).strip()
+    return html.escape(testo, quote=False)
+
+
 def chiedi_a_gemini(domanda, cronologia):
     if not GEMINI_API_KEY:
         return "Errore: chiave API mancante.", cronologia
@@ -48,7 +56,6 @@ def chiedi_a_gemini(domanda, cronologia):
         f"{GEMINI_MODEL}:generateContent"
     )
 
-    # Limita la cronologia agli ultimi 4 turni per tagliare latenza e token di input
     contents = list(cronologia[-4:])
     contents.append({"role": "user", "parts": [{"text": domanda}]})
 
@@ -63,14 +70,13 @@ def chiedi_a_gemini(domanda, cronologia):
 
     t0 = time.monotonic()
     try:
-        # Timeout separato: connessione rapida (1.5s) + lettura contenuta (4.5s)
         res = sessione_http.post(url, json=payload, timeout=(1.5, 4.5))
         elapsed = time.monotonic() - t0
         app.logger.info("Gemini latency: %.2fs (HTTP %s)", elapsed, res.status_code)
 
         data = res.json()
         if "error" in data:
-            return f"Errore Google: {data['error'].get('message', '')}", cronologia
+            return "Errore nella risposta di Gemini. Riprova.", cronologia
 
         candidati = data.get("candidates") or []
         parti = (candidati[0].get("content") or {}).get("parts") or [] if candidati else []
@@ -78,16 +84,7 @@ def chiedi_a_gemini(domanda, cronologia):
         if not testo:
             return "Nessuna risposta generata. Riprova.", cronologia
 
-        testo_pulito = (
-            testo.replace("*", "")
-            .replace("#", "")
-            .replace("&", " e ")
-            .replace("<", "")
-            .replace(">", "")
-            .replace('"', "")
-            .strip()
-        )
-
+        testo_pulito = pulisci_testo_ssml(testo)
         nuova_cronologia = contents + [{"role": "model", "parts": [{"text": testo_pulito}]}]
         return testo_pulito, nuova_cronologia[-4:]
     except requests.Timeout:
@@ -98,9 +95,8 @@ def chiedi_a_gemini(domanda, cronologia):
         return "Errore temporaneo del servizio. Riprova.", cronologia
 
 
-def formatta_voce_giorgio(testo):
-    # Se noti esitazioni o errori SSML su Alexa, testa temporaneamente senza <voice name="Giorgio">
-    return f'<speak><voice name="Giorgio">{testo}</voice></speak>'
+def formatta_ssml(testo):
+    return f"<speak>{pulisci_testo_ssml(testo)}</speak>"
 
 
 @app.route("/alexa", methods=["POST"])
@@ -126,7 +122,7 @@ def alexa_webhook():
             domanda = ""
             for slot_data in slots.values():
                 if isinstance(slot_data, dict) and slot_data.get("value"):
-                    domanda = slot_data["value"].strip()
+                    domanda = str(slot_data["value"]).strip()
                     break
 
             if not domanda:
@@ -151,12 +147,16 @@ def alexa_webhook():
         "version": "1.0",
         "sessionAttributes": {"cronologia": cronologia},
         "response": {
-            "outputSpeech": {"type": "SSML", "ssml": formatta_voce_giorgio(testo)},
+            "outputSpeech": {"type": "SSML", "ssml": formatta_ssml(testo)},
             "shouldEndSession": fine_sessione,
         },
     }
     if not fine_sessione:
         risposta["response"]["reprompt"] = {
-            "outputSpeech": {"type": "SSML", "ssml": formatta_voce_giorgio("Resto in ascolto.")}
+            "outputSpeech": {"type": "SSML", "ssml": formatta_ssml("Resto in ascolto.")}
         }
-    return jsonify
+    return jsonify(risposta)
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
