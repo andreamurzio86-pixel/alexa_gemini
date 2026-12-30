@@ -7,29 +7,16 @@ from flask import Flask, jsonify, request
 
 app = Flask(__name__)
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-
-
-def _normalizza_modello(nome: str) -> str:
-    nome = (nome or "").strip()
-    if nome.startswith("models/"):
-        return nome[len("models/") :]
-    return nome
-
-
-GEMINI_MODEL = _normalizza_modello(
-    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-)
-GEMINI_FALLBACK_MODEL = _normalizza_modello(
-    os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
-)
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
+GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b").strip()
 
 SYSTEM_PROMPT = (
     "Sei Giorgio, un assistente vocale italiano. Rispondi in modo diretto, "
     "chiaro e conciso (massimo 1-2 frasi, niente elenchi o markdown)."
 )
 
-# Cronologia leggera in memoria per sessionId (max ultimi 2 scambi)
+# Cronologia leggera in memoria per sessionId (max ultimi 2 scambi = 4 messaggi)
 SESSIONI: dict[str, list[dict]] = {}
 
 # Sessione HTTP riutilizzabile per contenere TLS/handshake
@@ -76,54 +63,46 @@ def estrai_testo_slot(body: dict) -> str:
     return ""
 
 
-def _costruisci_payload(contents: list[dict]) -> dict:
-    return {
-        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-        "contents": contents,
-        "generationConfig": {
-            "temperature": 0.3,
-            "maxOutputTokens": 75,
-        },
-    }
-
-
-def _chiama_modello(modello: str, payload: dict) -> tuple[str | None, str]:
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{modello}:generateContent"
-    )
+def _chiama_groq(modello: str, messages: list[dict]) -> tuple[str | None, str]:
+    url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
-        "x-goog-api-key": GEMINI_API_KEY,
+        "Authorization": f"Bearer {GROQ_API_KEY}",
         "Content-Type": "application/json",
+    }
+    payload = {
+        "model": modello,
+        "messages": messages,
+        "temperature": 0.3,
+        "max_tokens": 120,
     }
 
     t0 = time.monotonic()
     try:
         res = SESSIONE_HTTP.post(
-            url, headers=headers, json=payload, timeout=(3.0, 15.0)
+            url, headers=headers, json=payload, timeout=(1.5, 4.5)
         )
         elapsed = time.monotonic() - t0
         print(
-            f"Gemini latency: {elapsed:.2f}s (model={modello}, HTTP {res.status_code})",
+            f"Groq latency: {elapsed:.2f}s (model={modello}, HTTP {res.status_code})",
             flush=True,
         )
 
         data = res.json() if res.content else {}
+
+        if res.status_code == 429:
+            print(f"Groq rate limit ({modello}): {res.text[:300]}", flush=True)
+            return None, "Ho raggiunto il limite di richieste, riprova tra poco."
+
         if res.status_code != 200 or "error" in data:
-            print(
-                f"Errore API Gemini ({modello}): {res.text[:500]}", flush=True
-            )
+            print(f"Errore API Groq ({modello}): {res.text[:500]}", flush=True)
             return None, "Servizio momentaneamente non disponibile. Riprova."
 
-        candidati = data.get("candidates") or []
-        parti = (
-            (candidati[0].get("content") or {}).get("parts") or []
-            if candidati
-            else []
+        choices = data.get("choices") or []
+        testo = (
+            ((choices[0].get("message") or {}).get("content") or "").strip()
+            if choices
+            else ""
         )
-        testo = "".join(
-            p.get("text", "") for p in parti if isinstance(p, dict)
-        ).strip()
         if not testo:
             return None, "Non ho trovato una risposta breve. Riprova."
         return testo, ""
@@ -131,43 +110,47 @@ def _chiama_modello(modello: str, payload: dict) -> tuple[str | None, str]:
     except requests.Timeout:
         elapsed = time.monotonic() - t0
         print(
-            f"WARNING: Gemini timeout dopo {elapsed:.2f}s (model={modello})",
+            f"WARNING: Groq timeout dopo {elapsed:.2f}s (model={modello})",
             flush=True,
         )
-        return None, "Risposta troppo lenta, riprova con una domanda più breve."
+        return None, "Risposta troppo lenta, riprova."
     except Exception as exc:
         elapsed = time.monotonic() - t0
         print(
-            f"ERROR: eccezione Gemini dopo {elapsed:.2f}s (model={modello}): {exc}",
+            f"ERROR: eccezione Groq dopo {elapsed:.2f}s (model={modello}): {exc}",
             flush=True,
         )
         return None, "Errore temporaneo del servizio. Riprova."
 
 
-def chiedi_a_gemini(domanda: str, cronologia: list[dict]) -> tuple[str, list[dict]]:
-    if not GEMINI_API_KEY:
-        return "Chiave API Gemini non configurata.", cronologia
+def chiedi_a_groq(domanda: str, cronologia: list[dict]) -> tuple[str, list[dict]]:
+    if not GROQ_API_KEY:
+        return "Chiave API Groq non configurata.", cronologia
 
-    contents = list(cronologia[-2:]) + [
-        {"role": "user", "parts": [{"text": domanda}]}
-    ]
-    payload = _costruisci_payload(contents)
+    messages = (
+        [{"role": "system", "content": SYSTEM_PROMPT}]
+        + list(cronologia[-4:])
+        + [{"role": "user", "content": domanda}]
+    )
 
     print(
-        f"Gemini req: model={GEMINI_MODEL} fallback={GEMINI_FALLBACK_MODEL} chars={len(domanda)} hist={len(cronologia[-2:])}",
+        f"Groq req: model={GROQ_MODEL} chars={len(domanda)} hist={len(cronologia[-4:])}",
         flush=True,
     )
 
-    testo, msg_errore = _chiama_modello(GEMINI_MODEL, payload)
-    if testo is None and GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
-        print(f"Tentativo fallback su {GEMINI_FALLBACK_MODEL}...", flush=True)
-        testo, msg_errore = _chiama_modello(GEMINI_FALLBACK_MODEL, payload)
+    testo, msg_errore = _chiama_groq(GROQ_MODEL, messages)
+    if testo is None and GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL:
+        print(f"Tentativo fallback su {GROQ_FALLBACK_MODEL}...", flush=True)
+        testo, msg_errore = _chiama_groq(GROQ_FALLBACK_MODEL, messages)
 
     if testo is None:
         return msg_errore or "Servizio non disponibile.", cronologia
 
-    nuova_cronologia = contents + [{"role": "model", "parts": [{"text": testo}]}]
-    return testo, nuova_cronologia[-2:]
+    nuova_cronologia = list(cronologia[-2:]) + [
+        {"role": "user", "content": domanda},
+        {"role": "assistant", "content": testo},
+    ]
+    return testo, nuova_cronologia[-4:]
 
 
 @app.route("/alexa", methods=["POST"])
@@ -196,7 +179,7 @@ def alexa_webhook():
         or "default"
     )
     cronologia = SESSIONI.get(session_id, [])
-    risposta, nuova_cronologia = chiedi_a_gemini(domanda, cronologia)
+    risposta, nuova_cronologia = chiedi_a_groq(domanda, cronologia)
     SESSIONI[session_id] = nuova_cronologia
 
     return risposta_alexa(risposta, end_session=False)
