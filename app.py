@@ -293,4 +293,4 @@ def _esegui_con_modello(
 
         # Rete di sicurezza se il modello rifiuta senza cercare
         query = domanda
-    if query not in cache_web:
+        if query not in cache_web:
