@@ -286,7 +286,7 @@ def _esegui_con_modello(
     tool_calls = msg.get("tool_calls") or []
 
     # Caso A: nessuna ricerca attivata dal modello
-  if not tool_calls:
+    if not tool_calls:
         testo = (msg.get("content") or "").strip()
         if testo and not any(r in testo.lower() for r in FRASI_RIFIUTO):
             return testo
@@ -298,3 +298,80 @@ def _esegui_con_modello(
         return _sintetizza_con_web(
             modello, domanda, cronologia, query, cache_web[query], t_inizio
         )
+
+    # Caso B: ricerca attivata tramite tool call
+    tc = tool_calls[0]
+    fn = tc.get("function") or {}
+    if fn.get("name") != "cerca_sul_web":
+        return None
+
+    try:
+        args = json.loads(fn.get("arguments") or "{}")
+    except json.JSONDecodeError:
+        args = {}
+    query = (args.get("query") or domanda).strip()
+
+    if query not in cache_web:
+        cache_web[query] = cerca_sul_web(query)
+
+    return _sintetizza_con_web(
+        modello, domanda, cronologia, query, cache_web[query], t_inizio
+    )
+
+
+def chiedi_a_groq(domanda: str, cronologia: list[dict]) -> tuple[str, list[dict]]:
+    if not GROQ_API_KEY:
+        return "Chiave API Groq non configurata.", cronologia
+
+    t_inizio = time.monotonic()
+    cache_web: dict[str, str] = {}
+
+    print(f"Groq req: model={GROQ_MODEL} chars={len(domanda)}", flush=True)
+
+    testo = _esegui_con_modello(GROQ_MODEL, domanda, cronologia, t_inizio, cache_web)
+    if testo is None and GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL:
+        print(f"Tentativo fallback su {GROQ_FALLBACK_MODEL}...", flush=True)
+        testo = _esegui_con_modello(
+            GROQ_FALLBACK_MODEL, domanda, cronologia, t_inizio, cache_web
+        )
+
+    if not testo:
+        return "Non riesco a trovare una risposta aggiornata in questo momento. Riprova.", cronologia
+
+    nuova_cronologia = list(cronologia[-2:]) + [
+        {"role": "user", "content": domanda},
+        {"role": "assistant", "content": testo},
+    ]
+    return testo, nuova_cronologia[-4:]
+
+
+@app.route("/alexa", methods=["POST"])
+def alexa_webhook():
+    body = request.get_json(silent=True) or {}
+    req = body.get("request") or {}
+    req_type = req.get("type", "")
+
+    if req_type == "LaunchRequest":
+        return risposta_alexa("Ciao, sono Giorgio. Dimmi pure.", end_session=False)
+
+    if req_type == "SessionEndedRequest":
+        return jsonify({"version": "1.0", "response": {"shouldEndSession": True}})
+
+    intent_name = ((req.get("intent") or {}).get("name")) or ""
+    if intent_name in ("AMAZON.StopIntent", "AMAZON.CancelIntent"):
+        return risposta_alexa("A presto.", end_session=True)
+
+    domanda = estrai_testo_slot(body)
+    if not domanda:
+        return risposta_alexa("Non ho sentito la domanda, riprova.", end_session=False)
+
+    session_id = (
+        ((body.get("session") or {}).get("sessionId"))
+        or request.remote_addr
+        or "default"
+    )
+    cronologia = SESSIONI.get(session_id, [])
+    risposta, nuova_cronologia = chiedi_a_groq(domanda, cronologia)
+    SESSIONI[session_id] = nuova_cronologia
+
+    return risposta_alexa(risposta, end_session=False)
