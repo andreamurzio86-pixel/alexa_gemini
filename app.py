@@ -17,7 +17,6 @@ GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b").strip
 
 TZ_ITALIA = ZoneInfo("Europe/Rome")
 
-# Definizione del tool che Groq può decidere autonomamente di chiamare
 WEB_SEARCH_TOOL = [
     {
         "type": "function",
@@ -25,16 +24,15 @@ WEB_SEARCH_TOOL = [
             "name": "cerca_sul_web",
             "description": (
                 "Cerca informazioni aggiornate in tempo reale su internet. "
-                "Usala SEMPRE per domande su notizie recenti, attualità, programmi TV, "
-                "meteo, eventi, risultati sportivi, prezzi, orari o qualsiasi fatto "
-                "che può cambiare nel tempo."
+                "Usala SEMPRE per notizie recenti, attualità, programmi TV, "
+                "meteo, eventi, risultati sportivi, prezzi o orari."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "La query di ricerca ottimizzata in italiano per trovare la risposta aggiornata.",
+                        "description": "Query di ricerca breve in italiano.",
                     }
                 },
                 "required": ["query"],
@@ -43,7 +41,6 @@ WEB_SEARCH_TOOL = [
     }
 ]
 
-# Frasi che indicano un rifiuto del modello senza aver cercato sul web
 FRASI_RIFIUTO = (
     "non posso recuperare",
     "non posso accedere",
@@ -54,10 +51,8 @@ FRASI_RIFIUTO = (
     "non posso fornire informazioni aggiornate",
 )
 
-# Cronologia leggera in memoria per sessionId (max ultimi 2 scambi = 4 messaggi)
 SESSIONI: dict[str, list[dict]] = {}
 
-# Sessione HTTP riutilizzabile
 SESSIONE_HTTP = requests.Session()
 _adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0)
 SESSIONE_HTTP.mount("https://", _adapter)
@@ -76,8 +71,8 @@ def genera_system_prompt() -> str:
         f"Sei Giorgio, un assistente vocale italiano. "
         f"Data e ora attuale in Italia: {data_ora}. "
         f"IMPORTANTE: non dire MAI che non hai accesso a internet o ai dati in tempo reale. "
-        f"Se una domanda riguarda eventi di oggi, stasera, TV, meteo, notizie, sport, prezzi o attualità, "
-        f"CHIAMA OBBLIGATORIAMENTE la funzione cerca_sul_web prima di rispondere. "
+        f"Per eventi di oggi, stasera, TV, meteo, notizie, sport, prezzi o attualità, "
+        f"chiama cerca_sul_web. "
         f"Rispondi in modo diretto, naturale e conciso (massimo 1-2 frasi, niente elenchi o markdown)."
     )
 
@@ -85,7 +80,7 @@ def genera_system_prompt() -> str:
 def cerca_sul_web(query: str) -> str:
     t0 = time.monotonic()
     try:
-        with DDGS(timeout=2.5) as ddgs:
+        with DDGS(timeout=2.2) as ddgs:
             risultati = list(ddgs.text(query, region="it-it", max_results=3))
         elapsed = time.monotonic() - t0
         print(
@@ -98,7 +93,7 @@ def cerca_sul_web(query: str) -> str:
         for r in risultati:
             titolo = (r.get("title") or "").strip()
             body = (r.get("body") or "").strip()
-            pezzi.append(f"- {titolo}: {body[:220]}")
+            pezzi.append(f"- {titolo}: {body[:200]}")
         return "\n".join(pezzi)
     except Exception as exc:
         elapsed = time.monotonic() - t0
@@ -116,15 +111,18 @@ def pulisci_testo_ssml(testo: str) -> str:
 def risposta_alexa(testo: str, end_session: bool = False):
     testo_ssml = pulisci_testo_ssml(testo)
     ssml = f'<speak><voice name="Giorgio">{testo_ssml}</voice></speak>'
-    return jsonify(
-        {
-            "version": "1.0",
-            "response": {
-                "outputSpeech": {"type": "SSML", "ssml": ssml},
-                "shouldEndSession": end_session,
-            },
+    resp = {
+        "outputSpeech": {"type": "SSML", "ssml": ssml},
+        "shouldEndSession": end_session,
+    }
+    if not end_session:
+        resp["reprompt"] = {
+            "outputSpeech": {
+                "type": "SSML",
+                "ssml": '<speak><voice name="Giorgio">Dimmi pure.</voice></speak>',
+            }
         }
-    )
+    return jsonify({"version": "1.0", "response": resp})
 
 
 def estrai_testo_slot(body: dict) -> str:
@@ -186,9 +184,54 @@ def _post_groq(
         return None
 
 
-def _esegui_con_modello(modello: str, messages: list[dict], t_inizio: float) -> str | None:
-    # 1° passaggio: Groq decide se rispondere subito o chiamare cerca_sul_web
-    data = _post_groq(modello, messages, usa_tools=True, read_timeout=3.0)
+def _sintetizza_con_web(
+    modello: str,
+    domanda: str,
+    query_usata: str,
+    risultati_web: str,
+    t_inizio: float,
+) -> str | None:
+    rimasto = max(1.5, 6.5 - (time.monotonic() - t_inizio))
+    messaggi_sintesi = [
+        {
+            "role": "system",
+            "content": (
+                f"{genera_system_prompt()} "
+                f"Non chiamare funzioni o strumenti: rispondi solo a parole."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Domanda: {domanda}\n"
+                f"Ricerca ({query_usata}):\n{risultati_web}\n\n"
+                f"Rispondi in 1-2 frasi dirette."
+            ),
+        },
+    ]
+    data2 = _post_groq(modello, messaggi_sintesi, usa_tools=False, read_timeout=rimasto)
+    if not data2:
+        return None
+    testo = (
+        (((data2.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+    ).strip()
+    return testo or None
+
+
+def _esegui_con_modello(
+    modello: str,
+    domanda: str,
+    cronologia: list[dict],
+    t_inizio: float,
+    cache_web: dict[str, str],
+) -> str | None:
+    messages = (
+        [{"role": "system", "content": genera_system_prompt()}]
+        + list(cronologia[-4:])
+        + [{"role": "user", "content": domanda}]
+    )
+
+    data = _post_groq(modello, messages, usa_tools=True, read_timeout=2.8)
     if not data:
         return None
 
@@ -196,38 +239,16 @@ def _esegui_con_modello(modello: str, messages: list[dict], t_inizio: float) -> 
     msg = choice.get("message") or {}
     tool_calls = msg.get("tool_calls") or []
 
-    # Caso A: Groq non ha chiamato il tool
     if not tool_calls:
         testo = (msg.get("content") or "").strip()
         if testo and not any(r in testo.lower() for r in FRASI_RIFIUTO):
             return testo
 
-        # Rete di sicurezza: se ha rifiutato senza cercare, forziamo la ricerca web
-        domanda_utente = (messages[-1].get("content") or "").strip()
-        if not domanda_utente:
-            return testo or None
+        query = domanda
+        if query not in cache_web:
+            cache_web[query] = cerca_sul_web(query)
+        return _sintetizza_con_web(modello, domanda, query, cache_web[query], t_inizio)
 
-        print("Rifiuto rilevato senza tool call: forzo ricerca DDGS...", flush=True)
-        risultati_web = cerca_sul_web(domanda_utente)
-        rimasto = max(1.5, 6.5 - (time.monotonic() - t_inizio))
-
-        messaggi_forzati = list(messages) + [
-            {
-                "role": "system",
-                "content": (
-                    f"Usa questi risultati web aggiornati per rispondere direttamente "
-                    f"alla domanda dell'utente (massimo 1-2 frasi):\n{risultati_web}"
-                ),
-            }
-        ]
-        data2 = _post_groq(modello, messaggi_forzati, usa_tools=False, read_timeout=rimasto)
-        if not data2:
-            return testo or None
-        return (
-            (((data2.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
-        ).strip() or None
-
-    # Caso B: Groq ha richiesto cerca_sul_web
     tc = tool_calls[0]
     fn = tc.get("function") or {}
     if fn.get("name") != "cerca_sul_web":
@@ -237,37 +258,12 @@ def _esegui_con_modello(modello: str, messages: list[dict], t_inizio: float) -> 
         args = json.loads(fn.get("arguments") or "{}")
     except json.JSONDecodeError:
         args = {}
-    query = (args.get("query") or "").strip()
-    if not query:
-        return None
+    query = (args.get("query") or domanda).strip()
 
-    risultati_web = cerca_sul_web(query)
+    if query not in cache_web:
+        cache_web[query] = cerca_sul_web(query)
 
-    # Calcola il tempo rimasto prima del limite di Alexa (budget totale ~6.5s)
-    rimasto = max(1.5, 6.5 - (time.monotonic() - t_inizio))
-
-    # 2° passaggio: passiamo i risultati a Groq per la risposta vocale finale
-    messaggi_con_tool = list(messages) + [
-        {
-            "role": "assistant",
-            "tool_calls": [tc],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": tc.get("id", "call_1"),
-            "name": "cerca_sul_web",
-            "content": risultati_web,
-        },
-    ]
-
-    data2 = _post_groq(modello, messaggi_con_tool, usa_tools=False, read_timeout=rimasto)
-    if not data2:
-        return None
-
-    testo = (
-        (((data2.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
-    ).strip()
-    return testo or None
+    return _sintetizza_con_web(modello, domanda, query, cache_web[query], t_inizio)
 
 
 def chiedi_a_groq(domanda: str, cronologia: list[dict]) -> tuple[str, list[dict]]:
@@ -275,18 +271,16 @@ def chiedi_a_groq(domanda: str, cronologia: list[dict]) -> tuple[str, list[dict]
         return "Chiave API Groq non configurata.", cronologia
 
     t_inizio = time.monotonic()
-    messages = (
-        [{"role": "system", "content": genera_system_prompt()}]
-        + list(cronologia[-4:])
-        + [{"role": "user", "content": domanda}]
-    )
+    cache_web: dict[str, str] = {}
 
     print(f"Groq req: model={GROQ_MODEL} chars={len(domanda)}", flush=True)
 
-    testo = _esegui_con_modello(GROQ_MODEL, messages, t_inizio)
+    testo = _esegui_con_modello(GROQ_MODEL, domanda, cronologia, t_inizio, cache_web)
     if testo is None and GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL:
         print(f"Tentativo fallback su {GROQ_FALLBACK_MODEL}...", flush=True)
-        testo = _esegui_con_modello(GROQ_FALLBACK_MODEL, messages, t_inizio)
+        testo = _esegui_con_modello(
+            GROQ_FALLBACK_MODEL, domanda, cronologia, t_inizio, cache_web
+        )
 
     if not testo:
         return "Non riesco a trovare una risposta aggiornata in questo momento. Riprova.", cronologia
@@ -302,7 +296,6 @@ def chiedi_a_groq(domanda: str, cronologia: list[dict]) -> tuple[str, list[dict]
 def alexa_webhook():
     body = request.get_json(silent=True) or {}
     req = body.get("request") or {}
-    print(f"ALEXA REQ RAW: {json.dumps(req, ensure_ascii=False)}", flush=True)
     req_type = req.get("type", "")
 
     if req_type == "LaunchRequest":
