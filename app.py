@@ -286,7 +286,7 @@ def _esegui_con_modello(
     tool_calls = msg.get("tool_calls") or []
 
     # Caso A: nessuna ricerca attivata dal modello
-    if not tool_calls:
+  if not tool_calls:
         testo = (msg.get("content") or "").strip()
         if testo and not any(r in testo.lower() for r in FRASI_RIFIUTO):
             return testo
@@ -294,3 +294,7 @@ def _esegui_con_modello(
         # Rete di sicurezza se il modello rifiuta senza cercare
         query = domanda
         if query not in cache_web:
+            cache_web[query] = cerca_sul_web(query)
+        return _sintetizza_con_web(
+            modello, domanda, cronologia, query, cache_web[query], t_inizio
+        )
