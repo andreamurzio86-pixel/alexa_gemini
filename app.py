@@ -16,6 +16,9 @@ SERPER_API_KEY = os.getenv("SERPER_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b").strip()
 
+SERPER_CACHE_TTL_SEC = int(os.getenv("SERPER_CACHE_TTL_SEC", "600"))
+SERPER_CACHE_MAX = int(os.getenv("SERPER_CACHE_MAX", "256"))
+
 TZ_ITALIA = ZoneInfo("Europe/Rome")
 
 WEB_SEARCH_TOOL = [
@@ -25,10 +28,10 @@ WEB_SEARCH_TOOL = [
             "name": "cerca_sul_web",
             "description": (
                 "Cerca informazioni aggiornate in tempo reale su Google. "
-                "Usala SEMPRE per notizie recenti, attualità, programmi TV, "
-                "meteo, eventi, risultati sportivi, classifiche, prezzi o orari. "
-                "Riformula la richiesta in una query breve e asciutta in italiano "
-                "(es. 'risultati Milan Serie A' invece di 'dimmi gli ultimi risultati del Milan oggi')."
+                "Usala SOLO per notizie, meteo, sport, classifiche, programmi TV, "
+                "prezzi, orari o fatti recenti. Non usarla per definizioni, "
+                "matematica, traduzioni o concetti generali. "
+                "Riformula la richiesta in una query breve e asciutta in italiano."
             ),
             "parameters": {
                 "type": "object",
@@ -54,8 +57,22 @@ FRASI_RIFIUTO = (
     "non posso fornire informazioni aggiornate",
 )
 
+TERMINI_ATTUALITA = (
+    "oggi", "domani", "ieri", "adesso", "ora", "stasera", "stamattina",
+    "meteo", "temperatura", "pioggia", "previsioni",
+    "risultato", "risultati", "partita", "partite", "classifica", "marcatori",
+    "diretta", "live", "quote", "formazioni",
+    "notizie", "news", "ultime", "cronaca", "sciopero", "allerta",
+    "prezzo", "prezzi", "borsa", "spread", "cambio", "euro", "bitcoin",
+    "programmi tv", "in tv", "palinsesto", "film stasera",
+    "aperto", "chiuso", "orari", "uscita", "album", "serie tv",
+)
+
 # Cronologia leggera in memoria per sessionId (max ultimi 2 scambi = 4 messaggi)
 SESSIONI: dict[str, list[dict]] = {}
+
+# Cache TTL in memoria per le risposte Serper: chiave -> (scadenza_monotonic, testo)
+CACHE_SERPER: dict[str, tuple[float, str]] = {}
 
 # Sessione HTTP riutilizzabile
 SESSIONE_HTTP = requests.Session()
@@ -76,14 +93,56 @@ def genera_system_prompt() -> str:
         f"Sei Giorgio, un assistente vocale italiano. "
         f"Data e ora attuale in Italia: {data_ora}. "
         f"IMPORTANTE: non dire MAI che non hai accesso a internet o ai dati in tempo reale. "
-        f"Per eventi di oggi, stasera, TV, meteo, notizie, sport, prezzi o attualità, "
-        f"chiama sempre cerca_sul_web con una query breve senza parole superflue. "
+        f"Rispondi direttamente senza cercare sul web per definizioni, matematica, "
+        f"concetti generali, traduzioni o spiegazioni stabili. "
+        f"Chiama cerca_sul_web SOLO per notizie, meteo, sport, classifiche, "
+        f"programmi TV, prezzi, orari o fatti recenti con una query breve in italiano. "
         f"Rispondi in modo diretto, naturale e adatto alla voce (1-2 frasi per domande semplici, "
         f"fino a 3-4 frasi per confronti o spiegazioni complesse; niente elenchi o markdown)."
     )
 
 
+def _normalizza_query_cache(query: str) -> str:
+    return re.sub(r"\s+", " ", query.lower().strip())
+
+
+def _leggi_cache_serper(query: str) -> str | None:
+    chiave = _normalizza_query_cache(query)
+    entry = CACHE_SERPER.get(chiave)
+    if not entry:
+        return None
+    scadenza, valore = entry
+    if time.monotonic() >= scadenza:
+        CACHE_SERPER.pop(chiave, None)
+        return None
+    print(f"Serper cache HIT (q={chiave!r})", flush=True)
+    return valore
+
+
+def _scrivi_cache_serper(query: str, valore: str) -> None:
+    if not valore or valore.startswith((
+        "Chiave API",
+        "Ricerca web temporaneamente",
+        "Nessun risultato",
+    )):
+        return
+    chiave = _normalizza_query_cache(query)
+    now = time.monotonic()
+    if len(CACHE_SERPER) >= SERPER_CACHE_MAX:
+        scadute = [k for k, (exp, _) in CACHE_SERPER.items() if exp <= now]
+        for k in scadute:
+            CACHE_SERPER.pop(k, None)
+        if len(CACHE_SERPER) >= SERPER_CACHE_MAX:
+            oldest_key = next(iter(CACHE_SERPER))
+            CACHE_SERPER.pop(oldest_key, None)
+    CACHE_SERPER[chiave] = (now + SERPER_CACHE_TTL_SEC, valore)
+
+
 def cerca_sul_web(query: str) -> str:
+    cached = _leggi_cache_serper(query)
+    if cached is not None:
+        return cached
+
     if not SERPER_API_KEY:
         print("ERROR: SERPER_API_KEY non configurata.", flush=True)
         return "Chiave API Serper non configurata."
@@ -112,25 +171,24 @@ def cerca_sul_web(query: str) -> str:
         data = res.json()
         pezzi = []
 
-        # Riquadro diretto di Google (risposte rapide, meteo, calcoli, orari)
         if data.get("answerBox"):
             ab = data["answerBox"]
             val = ab.get("answer") or ab.get("snippet") or ab.get("title") or ""
             if val:
                 pezzi.append(f"RISPOSTA DIRETTA: {val}")
 
-        # Dati sportivi strutturati (risultati, classifiche, prossime partite)
         if data.get("sportsResults"):
             sr = data["sportsResults"]
             pezzi.append(f"SPORT: {json.dumps(sr, ensure_ascii=False)[:500]}")
 
-        # Risultati organici puliti
         for r in (data.get("organic") or [])[:4]:
             titolo = (r.get("title") or "").strip()
             snippet = (r.get("snippet") or "").strip()
             pezzi.append(f"- {titolo}: {snippet[:260]}")
 
-        return "\n".join(pezzi) if pezzi else "Nessun risultato trovato."
+        testo = "\n".join(pezzi) if pezzi else "Nessun risultato trovato."
+        _scrivi_cache_serper(query, testo)
+        return testo
     except requests.Timeout:
         elapsed = time.monotonic() - t0
         print(f"WARNING: Serper timeout dopo {elapsed:.2f}s (q={query!r})", flush=True)
@@ -291,7 +349,13 @@ def _esegui_con_modello(
         if testo and not any(r in testo.lower() for r in FRASI_RIFIUTO):
             return testo
 
-        # Rete di sicurezza se il modello rifiuta senza cercare
+        domanda_lc = domanda.lower()
+        ha_contesto_recente = any(m.get("role") == "assistant" for m in cronologia[-2:])
+        richiede_web = any(t in domanda_lc for t in TERMINI_ATTUALITA)
+        if not richiede_web and ha_contesto_recente:
+            return testo or None
+
+        # Rete di sicurezza solo su domande plausibilmente aggiornate
         query = domanda
         if query not in cache_web:
             cache_web[query] = cerca_sul_web(query)
