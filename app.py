@@ -7,11 +7,12 @@ from zoneinfo import ZoneInfo
 import requests
 from requests.adapters import HTTPAdapter
 from flask import Flask, jsonify, request
-from ddgs import DDGS
 
 app = Flask(__name__)
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+SERPER_API_KEY = os.getenv("SERPER_API_KEY", "").strip()
+
 GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b").strip()
 
@@ -23,16 +24,18 @@ WEB_SEARCH_TOOL = [
         "function": {
             "name": "cerca_sul_web",
             "description": (
-                "Cerca informazioni aggiornate in tempo reale su internet. "
+                "Cerca informazioni aggiornate in tempo reale su Google. "
                 "Usala SEMPRE per notizie recenti, attualità, programmi TV, "
-                "meteo, eventi, risultati sportivi, prezzi o orari."
+                "meteo, eventi, risultati sportivi, classifiche, prezzi o orari. "
+                "Riformula la richiesta in una query breve e asciutta in italiano "
+                "(es. 'risultati Milan Serie A' invece di 'dimmi gli ultimi risultati del Milan oggi')."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Query di ricerca breve in italiano.",
+                        "description": "Query di ricerca breve e mirata in italiano.",
                     }
                 },
                 "required": ["query"],
@@ -51,8 +54,10 @@ FRASI_RIFIUTO = (
     "non posso fornire informazioni aggiornate",
 )
 
+# Cronologia leggera in memoria per sessionId (max ultimi 2 scambi = 4 messaggi)
 SESSIONI: dict[str, list[dict]] = {}
 
+# Sessione HTTP riutilizzabile
 SESSIONE_HTTP = requests.Session()
 _adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0)
 SESSIONE_HTTP.mount("https://", _adapter)
@@ -72,32 +77,67 @@ def genera_system_prompt() -> str:
         f"Data e ora attuale in Italia: {data_ora}. "
         f"IMPORTANTE: non dire MAI che non hai accesso a internet o ai dati in tempo reale. "
         f"Per eventi di oggi, stasera, TV, meteo, notizie, sport, prezzi o attualità, "
-        f"chiama cerca_sul_web. "
-        f"Rispondi in modo diretto, naturale e conciso (massimo 1-2 frasi, niente elenchi o markdown)."
+        f"chiama sempre cerca_sul_web con una query breve senza parole superflue. "
+        f"Rispondi in modo diretto, naturale e adatto alla voce (1-2 frasi per domande semplici, "
+        f"fino a 3-4 frasi per confronti o spiegazioni complesse; niente elenchi o markdown)."
     )
 
 
 def cerca_sul_web(query: str) -> str:
+    if not SERPER_API_KEY:
+        print("ERROR: SERPER_API_KEY non configurata.", flush=True)
+        return "Chiave API Serper non configurata."
+
     t0 = time.monotonic()
     try:
-        with DDGS(timeout=2.0) as ddgs:
-            risultati = list(ddgs.text(query, region="it-it", max_results=3))
+        res = SESSIONE_HTTP.post(
+            "https://google.serper.dev/search",
+            headers={
+                "X-API-KEY": SERPER_API_KEY,
+                "Content-Type": "application/json",
+            },
+            json={"q": query, "gl": "it", "hl": "it", "num": 4},
+            timeout=(1.0, 2.5),
+        )
         elapsed = time.monotonic() - t0
         print(
-            f"DDGS latency: {elapsed:.2f}s (query={query!r}, risultati={len(risultati)})",
+            f"Serper latency: {elapsed:.2f}s (HTTP {res.status_code}, q={query!r})",
             flush=True,
         )
-        if not risultati:
-            return "Nessun risultato trovato sul web."
+
+        if res.status_code != 200:
+            print(f"Errore API Serper: {res.text[:300]}", flush=True)
+            return "Ricerca web temporaneamente non disponibile."
+
+        data = res.json()
         pezzi = []
-        for r in risultati:
+
+        # Riquadro diretto di Google (risposte rapide, meteo, calcoli, orari)
+        if data.get("answerBox"):
+            ab = data["answerBox"]
+            val = ab.get("answer") or ab.get("snippet") or ab.get("title") or ""
+            if val:
+                pezzi.append(f"RISPOSTA DIRETTA: {val}")
+
+        # Dati sportivi strutturati (risultati, classifiche, prossime partite)
+        if data.get("sportsResults"):
+            sr = data["sportsResults"]
+            pezzi.append(f"SPORT: {json.dumps(sr, ensure_ascii=False)[:500]}")
+
+        # Risultati organici puliti
+        for r in (data.get("organic") or [])[:4]:
             titolo = (r.get("title") or "").strip()
-            body = (r.get("body") or "").strip()
-            pezzi.append(f"- {titolo}: {body[:200]}")
-        return "\n".join(pezzi)
+            snippet = (r.get("snippet") or "").strip()
+            pezzi.append(f"- {titolo}: {snippet[:260]}")
+
+        return "\n".join(pezzi) if pezzi else "Nessun risultato trovato."
+    except requests.Timeout:
+        elapsed = time.monotonic() - t0
+        print(f"WARNING: Serper timeout dopo {elapsed:.2f}s (q={query!r})", flush=True)
+        return "Ricerca web temporaneamente troppo lenta."
     except Exception as exc:
         elapsed = time.monotonic() - t0
-        print(f"WARNING: DDGS errore dopo {elapsed:.2f}s: {exc}", flush=True)
+        print(f"WARNING: Serper errore dopo {elapsed:.2f}s: {exc}", flush=True)
         return "Ricerca web temporaneamente non disponibile."
 
 
@@ -105,7 +145,7 @@ def pulisci_testo_ssml(testo: str) -> str:
     testo = re.sub(r"[*_`#>-]+", " ", testo)
     testo = re.sub(r"\s+", " ", testo).strip()
     testo = testo.replace("&", "e").replace("<", " ").replace(">", " ")
-    return testo[:450]
+    return testo[:500]
 
 
 def risposta_alexa(testo: str, end_session: bool = False):
@@ -140,7 +180,7 @@ def _post_groq(
     modello: str,
     messages: list[dict],
     usa_tools: bool = True,
-    read_timeout: float = 3.0,
+    read_timeout: float = 2.8,
 ) -> dict | None:
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
@@ -187,28 +227,34 @@ def _post_groq(
 def _sintetizza_con_web(
     modello: str,
     domanda: str,
+    cronologia: list[dict],
     query_usata: str,
     risultati_web: str,
     t_inizio: float,
 ) -> str | None:
     rimasto = max(1.5, 6.5 - (time.monotonic() - t_inizio))
-    messaggi_sintesi = [
-        {
-            "role": "system",
-            "content": (
-                f"{genera_system_prompt()} "
-                f"Non chiamare funzioni o strumenti: rispondi solo a parole."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"Domanda: {domanda}\n"
-                f"Ricerca ({query_usata}):\n{risultati_web}\n\n"
-                f"Rispondi in 1-2 frasi dirette."
-            ),
-        },
-    ]
+    messaggi_sintesi = (
+        [
+            {
+                "role": "system",
+                "content": (
+                    f"{genera_system_prompt()} "
+                    f"Non chiamare funzioni o strumenti: rispondi solo a parole."
+                ),
+            }
+        ]
+        + list(cronologia[-4:])
+        + [
+            {
+                "role": "user",
+                "content": (
+                    f"Domanda: {domanda}\n"
+                    f"Risultati Google ({query_usata}):\n{risultati_web}\n\n"
+                    f"Rispondi in modo diretto, chiaro e adatto alla lettura vocale."
+                ),
+            }
+        ]
+    )
     data2 = _post_groq(modello, messaggi_sintesi, usa_tools=False, read_timeout=rimasto)
     if not data2:
         return None
@@ -239,86 +285,12 @@ def _esegui_con_modello(
     msg = choice.get("message") or {}
     tool_calls = msg.get("tool_calls") or []
 
+    # Caso A: nessuna ricerca attivata dal modello
     if not tool_calls:
         testo = (msg.get("content") or "").strip()
         if testo and not any(r in testo.lower() for r in FRASI_RIFIUTO):
             return testo
 
+        # Rete di sicurezza se il modello rifiuta senza cercare
         query = domanda
         if query not in cache_web:
-            cache_web[query] = cerca_sul_web(query)
-        return _sintetizza_con_web(modello, domanda, query, cache_web[query], t_inizio)
-
-    tc = tool_calls[0]
-    fn = tc.get("function") or {}
-    if fn.get("name") != "cerca_sul_web":
-        return None
-
-    try:
-        args = json.loads(fn.get("arguments") or "{}")
-    except json.JSONDecodeError:
-        args = {}
-    query = (args.get("query") or domanda).strip()
-
-    if query not in cache_web:
-        cache_web[query] = cerca_sul_web(query)
-
-    return _sintetizza_con_web(modello, domanda, query, cache_web[query], t_inizio)
-
-
-def chiedi_a_groq(domanda: str, cronologia: list[dict]) -> tuple[str, list[dict]]:
-    if not GROQ_API_KEY:
-        return "Chiave API Groq non configurata.", cronologia
-
-    t_inizio = time.monotonic()
-    cache_web: dict[str, str] = {}
-
-    print(f"Groq req: model={GROQ_MODEL} chars={len(domanda)}", flush=True)
-
-    testo = _esegui_con_modello(GROQ_MODEL, domanda, cronologia, t_inizio, cache_web)
-    if testo is None and GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL:
-        print(f"Tentativo fallback su {GROQ_FALLBACK_MODEL}...", flush=True)
-        testo = _esegui_con_modello(
-            GROQ_FALLBACK_MODEL, domanda, cronologia, t_inizio, cache_web
-        )
-
-    if not testo:
-        return "Non riesco a trovare una risposta aggiornata in questo momento. Riprova.", cronologia
-
-    nuova_cronologia = list(cronologia[-2:]) + [
-        {"role": "user", "content": domanda},
-        {"role": "assistant", "content": testo},
-    ]
-    return testo, nuova_cronologia[-4:]
-
-
-@app.route("/alexa", methods=["POST"])
-def alexa_webhook():
-    body = request.get_json(silent=True) or {}
-    req = body.get("request") or {}
-    req_type = req.get("type", "")
-
-    if req_type == "LaunchRequest":
-        return risposta_alexa("Ciao, sono Giorgio. Dimmi pure.", end_session=False)
-
-    if req_type == "SessionEndedRequest":
-        return jsonify({"version": "1.0", "response": {"shouldEndSession": True}})
-
-    intent_name = ((req.get("intent") or {}).get("name")) or ""
-    if intent_name in ("AMAZON.StopIntent", "AMAZON.CancelIntent"):
-        return risposta_alexa("A presto.", end_session=True)
-
-    domanda = estrai_testo_slot(body)
-    if not domanda:
-        return risposta_alexa("Non ho sentito la domanda, riprova.", end_session=False)
-
-    session_id = (
-        ((body.get("session") or {}).get("sessionId"))
-        or request.remote_addr
-        or "default"
-    )
-    cronologia = SESSIONI.get(session_id, [])
-    risposta, nuova_cronologia = chiedi_a_groq(domanda, cronologia)
-    SESSIONI[session_id] = nuova_cronologia
-
-    return risposta_alexa(risposta, end_session=False)
