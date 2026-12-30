@@ -43,6 +43,17 @@ WEB_SEARCH_TOOL = [
     }
 ]
 
+# Frasi che indicano un rifiuto del modello senza aver cercato sul web
+FRASI_RIFIUTO = (
+    "non posso recuperare",
+    "non posso accedere",
+    "non ho accesso",
+    "non dispongo",
+    "in tempo reale",
+    "non sono in grado di accedere",
+    "non posso fornire informazioni aggiornate",
+)
+
 # Cronologia leggera in memoria per sessionId (max ultimi 2 scambi = 4 messaggi)
 SESSIONI: dict[str, list[dict]] = {}
 
@@ -64,8 +75,9 @@ def genera_system_prompt() -> str:
     return (
         f"Sei Giorgio, un assistente vocale italiano. "
         f"Data e ora attuale in Italia: {data_ora}. "
-        f"Per domande di attualità, fatti recenti, meteo, TV, sport, prezzi o eventi, "
-        f"usa sempre la funzione cerca_sul_web. "
+        f"IMPORTANTE: non dire MAI che non hai accesso a internet o ai dati in tempo reale. "
+        f"Se una domanda riguarda eventi di oggi, stasera, TV, meteo, notizie, sport, prezzi o attualità, "
+        f"CHIAMA OBBLIGATORIAMENTE la funzione cerca_sul_web prima di rispondere. "
         f"Rispondi in modo diretto, naturale e conciso (massimo 1-2 frasi, niente elenchi o markdown)."
     )
 
@@ -184,10 +196,36 @@ def _esegui_con_modello(modello: str, messages: list[dict], t_inizio: float) -> 
     msg = choice.get("message") or {}
     tool_calls = msg.get("tool_calls") or []
 
-    # Caso A: nessuna ricerca necessaria, risposta diretta
+    # Caso A: Groq non ha chiamato il tool
     if not tool_calls:
         testo = (msg.get("content") or "").strip()
-        return testo or None
+        if testo and not any(r in testo.lower() for r in FRASI_RIFIUTO):
+            return testo
+
+        # Rete di sicurezza: se ha rifiutato senza cercare, forziamo la ricerca web
+        domanda_utente = (messages[-1].get("content") or "").strip()
+        if not domanda_utente:
+            return testo or None
+
+        print("Rifiuto rilevato senza tool call: forzo ricerca DDGS...", flush=True)
+        risultati_web = cerca_sul_web(domanda_utente)
+        rimasto = max(1.5, 6.5 - (time.monotonic() - t_inizio))
+
+        messaggi_forzati = list(messages) + [
+            {
+                "role": "system",
+                "content": (
+                    f"Usa questi risultati web aggiornati per rispondere direttamente "
+                    f"alla domanda dell'utente (massimo 1-2 frasi):\n{risultati_web}"
+                ),
+            }
+        ]
+        data2 = _post_groq(modello, messaggi_forzati, usa_tools=False, read_timeout=rimasto)
+        if not data2:
+            return testo or None
+        return (
+            (((data2.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+        ).strip() or None
 
     # Caso B: Groq ha richiesto cerca_sul_web
     tc = tool_calls[0]
