@@ -302,6 +302,7 @@ def chiedi_a_groq(domanda: str, cronologia: list[dict]) -> tuple[str, list[dict]
 def alexa_webhook():
     body = request.get_json(silent=True) or {}
     req = body.get("request") or {}
+    print(f"ALEXA REQ RAW: {json.dumps(req, ensure_ascii=False)}", flush=True)
     req_type = req.get("type", "")
 
     if req_type == "LaunchRequest":
