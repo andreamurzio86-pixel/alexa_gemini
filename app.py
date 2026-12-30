@@ -12,8 +12,8 @@ from ddgs import DDGS
 app = Flask(__name__)
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
-GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b").strip()
 
 TZ_ITALIA = ZoneInfo("Europe/Rome")
 
@@ -80,7 +80,7 @@ def genera_system_prompt() -> str:
 def cerca_sul_web(query: str) -> str:
     t0 = time.monotonic()
     try:
-        with DDGS(timeout=2.2) as ddgs:
+        with DDGS(timeout=2.0) as ddgs:
             risultati = list(ddgs.text(query, region="it-it", max_results=3))
         elapsed = time.monotonic() - t0
         print(
@@ -151,7 +151,7 @@ def _post_groq(
         "model": modello,
         "messages": messages,
         "temperature": 0.3,
-        "max_tokens": 130,
+        "max_tokens": 130 if usa_tools else 300,
     }
     if usa_tools:
         payload["tools"] = WEB_SEARCH_TOOL
